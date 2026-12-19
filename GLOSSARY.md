@@ -52,6 +52,12 @@ _Avoid_: hang, stall
 A recorded **Session** whose **Tunnel** interface no longer exists.
 _Avoid_: dead session
 
+**Stop**:
+The **Supervisor** ending on purpose: after `akon vpn off`, after an **Authentication
+rejection**, or after too many failed attempts in a row. A stop logs the **Session** out
+and restores the host.
+_Avoid_: give up, crash
+
 **Recovery**:
 The **Supervisor** bringing back a **Tunnel** that carries traffic, with no user action.
 _Avoid_: self-heal, auto-reconnect
