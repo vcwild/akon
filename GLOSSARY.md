@@ -41,6 +41,20 @@ _Avoid_: dead session
 The **Supervisor** bringing back a **Tunnel** that carries traffic, with no user action.
 _Avoid_: self-heal, auto-reconnect
 
+**Suspect path**:
+A **Tunnel** whose server has not acknowledged sent data for a short time. It is a reason
+to start a **Hedged recovery**, not yet proof that the **Tunnel** is dead.
+_Avoid_: dead tunnel, unhealthy connection
+
+**Hedged recovery**:
+A **Recovery** that opens a new connection for the same **Session** while the old one stays
+open, and keeps whichever carries traffic first.
+_Avoid_: reconnect, failover
+
+**Session resume**:
+Bringing a **Tunnel** back on its existing **Session**, with no new login.
+_Avoid_: re-auth, reconnect
+
 **Force reconnect**:
 The user's explicit `akon vpn on --force`, which ends the current **Session** and starts a
 new one.
