@@ -26,7 +26,22 @@ The record of every change akon made to the host's networking for a **Tunnel**. 
 it so the host can be restored even after the **Supervisor** dies.
 _Avoid_: cleanup list
 
+**Physical network**:
+The network the host reaches the VPN server through, such as Wi-Fi or Ethernet. It carries
+the **Tunnel**.
+_Avoid_: underlay, uplink
+
+**Pin route**:
+The route that sends traffic for the VPN server through the **Physical network** instead of
+into the **Tunnel**.
+_Avoid_: server route, bypass route
+
 ### Failure and recovery
+
+**Network back**:
+The moment the **Physical network** can carry traffic again after a gap, such as after a
+Wi-Fi roam or a resume from suspend.
+_Avoid_: online, reconnected
 
 **Freeze**:
 The **Supervisor** is alive and reports a **Tunnel**, but no traffic flows and akon neither
