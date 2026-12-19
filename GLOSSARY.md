@@ -62,9 +62,14 @@ to start a **Hedged recovery**, not yet proof that the **Tunnel** is dead.
 _Avoid_: dead tunnel, unhealthy connection
 
 **Hedged recovery**:
-A **Recovery** that opens a new connection for the same **Session** while the old one stays
-open, and keeps whichever carries traffic first.
+A **Recovery** that opens a new connection for the same **Session** while the old one is
+still open. The new connection takes the **Session** over, and akon drops the old one.
 _Avoid_: reconnect, failover
+
+**Authentication rejection**:
+The server refusing the user's credentials. It is the one server answer that makes the
+**Supervisor** stop at once instead of trying again.
+_Avoid_: login failure, auth error
 
 **Session resume**:
 Bringing a **Tunnel** back on its existing **Session**, with no new login.
