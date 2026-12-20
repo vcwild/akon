@@ -19,7 +19,7 @@ use crate::vpn::backend::{
 use crate::vpn::f5::auth::{F5AuthForm, F5CookieJar};
 use crate::vpn::f5::config::{parse_options, parse_profile, F5Options};
 use crate::vpn::f5::dns::{DnsApplier, NoopDns};
-use crate::vpn::f5::framing::{f5_decap, f5_encap};
+use crate::vpn::f5::framing::{f5_encap, F5Deframer};
 use crate::vpn::f5::http::{send_request, HttpRequest, HttpResponse};
 use crate::vpn::f5::ppp::{lcp_terminate_request, PppNegotiator, PppPhase};
 use crate::vpn::f5::F5Error;
@@ -298,7 +298,7 @@ impl VpnBackend for NativeF5Backend {
             )
             .await;
 
-            let session = match handshake {
+            let mut session = match handshake {
                 Ok(Ok(session)) => session,
                 Ok(Err(e)) => {
                     let _ = tx.send(failure_event(&e));
@@ -333,7 +333,7 @@ impl VpnBackend for NativeF5Backend {
                 transport.as_mut(),
                 tun.as_mut(),
                 dns.as_mut(),
-                &session,
+                &mut session,
                 &tx,
                 &shared,
                 &shutdown,
@@ -613,6 +613,8 @@ struct Session {
     parsed_ip: std::net::IpAddr,
     /// Negotiated TUN configuration.
     tun_config: TunConfig,
+    /// Bytes of a frame that arrived with the end of PPP setup.
+    deframer: F5Deframer,
 }
 
 /// Run the F5 control-plane handshake, emitting lifecycle events and returning
@@ -665,7 +667,7 @@ async fn run_handshake(
 
     // --- 4. PPP negotiation to network up (over the now-open tunnel transport) ---
     let device = device.to_string();
-    let negotiator = run_ppp(transport.as_mut(), &upgrade.leftover).await?;
+    let (negotiator, deframer) = run_ppp(transport.as_mut(), &upgrade.leftover).await?;
 
     // Resolve the final IP: prefer the PPP-negotiated address; fall back to the
     // header-assigned one.
@@ -723,6 +725,7 @@ async fn run_handshake(
         device,
         parsed_ip,
         tun_config,
+        deframer,
     })
 }
 
@@ -737,7 +740,7 @@ async fn run_data_plane(
     transport: &mut dyn Transport,
     tun: &mut dyn TunDevice,
     dns: &mut dyn DnsApplier,
-    session: &Session,
+    session: &mut Session,
     tx: &UnboundedSender<LifecycleEvent>,
     shared: &Arc<Mutex<Shared>>,
     shutdown: &Arc<Notify>,
@@ -812,7 +815,14 @@ async fn run_data_plane(
 
     // Run the pump until it exits, then always revert DNS. The exit reason tells
     // the caller whether WE requested the disconnect or the tunnel dropped.
-    let reason = pump_packets(transport, tun, shutdown, session.magic).await;
+    let reason = pump_packets(
+        transport,
+        tun,
+        shutdown,
+        session.magic,
+        std::mem::take(&mut session.deframer),
+    )
+    .await;
     let _ = dns.revert(&session.device);
     reason
 }
@@ -837,6 +847,7 @@ async fn pump_packets(
     tun: &mut dyn TunDevice,
     shutdown: &Arc<Notify>,
     magic: u32,
+    mut deframer: F5Deframer,
 ) -> crate::vpn::backend::DisconnectReason {
     use crate::vpn::backend::DisconnectReason;
     use crate::vpn::f5::http::debug_log;
@@ -890,7 +901,7 @@ async fn pump_packets(
                         return DisconnectReason::ServerClosed;
                     }
                     Ok(n) => {
-                        if let Ok(frames) = f5_decap(&net_buf[..n]) {
+                        if let Ok(frames) = deframer.push(&net_buf[..n]) {
                             for ppp in frames {
                                 if let Some(ip_packet) = ppp_payload_if_ip(&ppp) {
                                     in_pkts += 1;
@@ -1023,11 +1034,15 @@ fn build_myvpn_path(opts: &F5Options) -> String {
 /// `prebuffered` carries any bytes the server coalesced after the `/myvpn`
 /// response (the start of the PPP stream on a real TLS connection); they are
 /// processed before reading more from the transport.
+/// Negotiate PPP and return the negotiator with the deframer. The deframer may
+/// hold the start of a frame that arrived with the last setup bytes, so the data
+/// plane must continue from it.
 async fn run_ppp(
     transport: &mut dyn Transport,
     prebuffered: &[u8],
-) -> Result<PppNegotiator, F5Error> {
+) -> Result<(PppNegotiator, F5Deframer), F5Error> {
     let mut negotiator = PppNegotiator::new();
+    let mut deframer = F5Deframer::new();
 
     // Send the initial LCP Config-Request(s).
     for frame in negotiator.start() {
@@ -1037,7 +1052,7 @@ async fn run_ppp(
 
     // Process any pre-buffered PPP bytes first.
     if !prebuffered.is_empty() {
-        drive_ppp_bytes(transport, &mut negotiator, prebuffered).await?;
+        drive_ppp_bytes(transport, &mut negotiator, &mut deframer, prebuffered).await?;
     }
 
     let mut buf = [0u8; 4096];
@@ -1045,7 +1060,7 @@ async fn run_ppp(
 
     loop {
         if matches!(negotiator.phase(), PppPhase::Up) {
-            return Ok(negotiator);
+            return Ok((negotiator, deframer));
         }
         if matches!(negotiator.phase(), PppPhase::Terminated) {
             return Err(F5Error::MalformedPpp("PPP terminated during setup".into()));
@@ -1063,12 +1078,12 @@ async fn run_ppp(
             Err(_) => return Err(F5Error::MalformedPpp("PPP negotiation timed out".into())),
         };
 
-        drive_ppp_bytes(transport, &mut negotiator, &buf[..n]).await?;
+        drive_ppp_bytes(transport, &mut negotiator, &mut deframer, &buf[..n]).await?;
     }
 }
 
 /// Decode F5 frames from `bytes` and feed each through the negotiator, sending
-/// any replies it produces.
+/// any replies it produces. `deframer` keeps a frame that `bytes` ends inside.
 ///
 /// Tolerant by design (matching openconnect): a frame that fails to decap or
 /// parse is logged and skipped rather than failing the whole session. Only a
@@ -1076,6 +1091,7 @@ async fn run_ppp(
 async fn drive_ppp_bytes(
     transport: &mut dyn Transport,
     negotiator: &mut PppNegotiator,
+    deframer: &mut F5Deframer,
     bytes: &[u8],
 ) -> Result<(), F5Error> {
     if crate::vpn::f5::http::debug_enabled() {
@@ -1086,7 +1102,7 @@ async fn drive_ppp_bytes(
         );
     }
 
-    let frames = match f5_decap(bytes) {
+    let frames = match deframer.push(bytes) {
         Ok(f) => f,
         Err(e) => {
             if crate::vpn::f5::http::debug_enabled() {
@@ -1238,10 +1254,9 @@ mod tests {
         let shutdown = std::sync::Arc::new(Notify::new());
         let magic = 0x0a0b0c0du32;
 
-        let pump =
-            tokio::spawn(
-                async move { pump_packets(&mut client, &mut tun, &shutdown, magic).await },
-            );
+        let pump = tokio::spawn(async move {
+            pump_packets(&mut client, &mut tun, &shutdown, magic, F5Deframer::new()).await
+        });
 
         // Server sends an Echo-Request (id 42); the pump must answer.
         let req = lcp_echo_request(42, 0x99887766, &[]);
@@ -1260,6 +1275,53 @@ mod tests {
         assert_eq!(pkt.proto, PPP_LCP);
         assert_eq!(pkt.code, ECHOREP, "pump must answer with an LCP Echo-Reply");
         assert_eq!(pkt.id, 42, "Echo-Reply must echo the request id");
+
+        pump.abort();
+    }
+
+    // A TLS read can end inside an F5 frame. The pump must keep the first part and
+    // deliver the packet once the rest arrives.
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn pump_delivers_a_packet_split_across_reads() {
+        use crate::vpn::f5::framing::f5_encap;
+        use crate::vpn::testkit::fake_tun::FakeTun;
+        use crate::vpn::testkit::transport::MemoryTransport;
+        use crate::vpn::transport::Transport;
+
+        let (mut client, mut server) = MemoryTransport::pair();
+        let (mut tun, tun_handle) = FakeTun::new();
+        let shutdown = std::sync::Arc::new(Notify::new());
+
+        let mut ip_packet = vec![0u8; 20];
+        ip_packet[0] = 0x45;
+        ip_packet[3] = 20;
+        let wire = f5_encap(&wrap_ip_in_ppp(&ip_packet));
+
+        let pump = tokio::spawn(async move {
+            pump_packets(&mut client, &mut tun, &shutdown, 1, F5Deframer::new()).await
+        });
+
+        server.send(&wire[..6]).await.expect("send first part");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            tun_handle.packets_to_os().is_empty(),
+            "half a frame is no packet"
+        );
+
+        server.send(&wire[6..]).await.expect("send the rest");
+        let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let packets = tun_handle.packets_to_os();
+                if !packets.is_empty() {
+                    return packets;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the packet should arrive once the frame is complete");
+        assert_eq!(delivered, vec![ip_packet]);
 
         pump.abort();
     }

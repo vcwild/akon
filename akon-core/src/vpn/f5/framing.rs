@@ -151,6 +151,56 @@ pub fn f5_decap(buf: &[u8]) -> Result<Vec<Vec<u8>>, F5Error> {
     Ok(out)
 }
 
+/// Splits the tunnel byte stream into F5 frames.
+///
+/// A read from the TLS stream can end anywhere, including inside a frame header or
+/// payload. The deframer keeps that incomplete tail and completes it with the
+/// bytes of the next [`push`](Self::push).
+#[derive(Debug, Default)]
+pub struct F5Deframer {
+    pending: Vec<u8>,
+}
+
+impl F5Deframer {
+    /// A deframer with nothing held back.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add `bytes` from the stream and return the PPP payload of every frame that
+    /// is now complete, in order. An incomplete last frame stays for the next call.
+    ///
+    /// # Errors
+    ///
+    /// [`F5Error::BadEncapMagic`] when a frame header does not start with
+    /// `0xf500`. The stream is then out of step, so the deframer drops what it
+    /// holds and the caller should end the tunnel.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, F5Error> {
+        self.pending.extend_from_slice(bytes);
+        let mut frames = Vec::new();
+        let mut offset = 0usize;
+
+        while self.pending.len() - offset >= F5_ENCAP_LEN {
+            let header = &self.pending[offset..offset + F5_ENCAP_LEN];
+            let magic = u16::from_be_bytes([header[0], header[1]]);
+            if magic != F5_ENCAP_MAGIC {
+                self.pending.clear();
+                return Err(F5Error::BadEncapMagic(magic));
+            }
+            let payload_len = u16::from_be_bytes([header[2], header[3]]) as usize;
+            let frame_end = offset + F5_ENCAP_LEN + payload_len;
+            if self.pending.len() < frame_end {
+                break;
+            }
+            frames.push(self.pending[offset + F5_ENCAP_LEN..frame_end].to_vec());
+            offset = frame_end;
+        }
+
+        self.pending.drain(..offset);
+        Ok(frames)
+    }
+}
+
 /// HDLC-frame a payload: compute the FCS16, escape, and wrap in `0x7e` flags.
 ///
 /// The FCS is computed over the *unescaped* payload, complemented, appended
@@ -281,6 +331,60 @@ mod tests {
             }
             other => panic!("expected TruncatedFrame, got {other:?}"),
         }
+    }
+
+    fn two_frames() -> (Vec<u8>, Vec<Vec<u8>>) {
+        let payloads = vec![vec![0x21, 0x45, 0x00, 0x01], vec![0xc0, 0x21, 0x09]];
+        let mut stream = f5_encap(&payloads[0]);
+        stream.extend(f5_encap(&payloads[1]));
+        (stream, payloads)
+    }
+
+    #[test]
+    fn deframer_returns_whole_frames_from_one_push() {
+        let (stream, payloads) = two_frames();
+        assert_eq!(F5Deframer::new().push(&stream).unwrap(), payloads);
+    }
+
+    #[test]
+    fn deframer_joins_a_frame_split_at_every_offset() {
+        let (stream, payloads) = two_frames();
+        for split in 0..=stream.len() {
+            let mut deframer = F5Deframer::new();
+            let mut frames = deframer.push(&stream[..split]).unwrap();
+            frames.extend(deframer.push(&stream[split..]).unwrap());
+            assert_eq!(frames, payloads, "split at byte {split}");
+        }
+    }
+
+    #[test]
+    fn deframer_accepts_one_byte_at_a_time() {
+        let (stream, payloads) = two_frames();
+        let mut deframer = F5Deframer::new();
+        let mut frames = Vec::new();
+        for byte in &stream {
+            frames.extend(deframer.push(std::slice::from_ref(byte)).unwrap());
+        }
+        assert_eq!(frames, payloads);
+    }
+
+    #[test]
+    fn deframer_keeps_an_empty_payload_frame() {
+        assert_eq!(
+            F5Deframer::new().push(&f5_encap(&[])).unwrap(),
+            vec![Vec::<u8>::new()]
+        );
+    }
+
+    #[test]
+    fn deframer_rejects_bad_magic_and_starts_clean() {
+        let mut deframer = F5Deframer::new();
+        assert_eq!(
+            deframer.push(&[0xF4, 0x00, 0x00, 0x00]),
+            Err(F5Error::BadEncapMagic(0xf400))
+        );
+        let (stream, payloads) = two_frames();
+        assert_eq!(deframer.push(&stream).unwrap(), payloads);
     }
 
     #[test]

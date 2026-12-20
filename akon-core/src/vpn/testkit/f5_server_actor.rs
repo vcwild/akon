@@ -15,7 +15,7 @@
 //! spawning [`F5ServerActor::run`] on a tokio task connected to the backend's
 //! transport peer.
 
-use crate::vpn::f5::framing::{f5_decap, f5_encap};
+use crate::vpn::f5::framing::{f5_encap, F5Deframer};
 use crate::vpn::f5::ppp::{
     self, build_ncp_frame, parse_ppp_frame, NcpOption, NcpPacket, CONFACK, CONFNAK, CONFREQ,
     PPP_IP6CP, PPP_IPCP, PPP_LCP,
@@ -230,6 +230,7 @@ impl F5ServerActor {
     async fn run_ppp_peer<T: Transport + ?Sized>(&self, transport: &mut T) {
         let mut buf = [0u8; 4096];
         let mut naked_ipcp = false;
+        let mut deframer = F5Deframer::new();
 
         loop {
             let n = match transport.recv(&mut buf).await {
@@ -237,7 +238,7 @@ impl F5ServerActor {
                 Ok(n) => n,
             };
 
-            let frames = match f5_decap(&buf[..n]) {
+            let frames = match deframer.push(&buf[..n]) {
                 Ok(f) => f,
                 Err(_) => continue,
             };
