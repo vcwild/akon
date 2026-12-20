@@ -47,11 +47,72 @@ impl TlsTransport {
     ) -> io::Result<Self> {
         let tcp = TcpStream::connect((host, port)).await?;
         tcp.set_nodelay(true).ok();
+        bound_dead_peer(&tcp)?;
         let connector = TlsConnector::from(config);
         let server_name = ServerName::try_from(host.to_string())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid server name"))?;
         let stream = connector.connect(server_name, tcp).await?;
         Ok(Self { stream })
+    }
+}
+
+/// How long sent data may stay unacknowledged before the kernel drops the
+/// connection. Without it a send on a dead path waits about 15 minutes, until
+/// `tcp_retries2` gives up.
+const TCP_USER_TIMEOUT_MS: libc::c_int = 45_000;
+/// Idle time before the first keepalive probe. The F5 server polls a live tunnel
+/// every 30 s, so a healthy tunnel never sends one.
+const KEEPALIVE_IDLE_SECS: libc::c_int = 35;
+/// Time between keepalive probes.
+const KEEPALIVE_INTERVAL_SECS: libc::c_int = 5;
+
+/// Make the kernel end the connection about 45 s after the peer stops answering,
+/// whether data is waiting to be acknowledged or the connection is idle.
+fn bound_dead_peer(tcp: &TcpStream) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = tcp.as_raw_fd();
+    set_socket_option(
+        fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_USER_TIMEOUT,
+        TCP_USER_TIMEOUT_MS,
+    )?;
+    set_socket_option(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
+    set_socket_option(
+        fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPIDLE,
+        KEEPALIVE_IDLE_SECS,
+    )?;
+    set_socket_option(
+        fd,
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPINTVL,
+        KEEPALIVE_INTERVAL_SECS,
+    )
+}
+
+fn set_socket_option(
+    fd: std::os::fd::RawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: `fd` is an open socket borrowed from a live `TcpStream`, and the
+    // option value is a `c_int` whose size is passed with it.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            (&value as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
@@ -135,5 +196,44 @@ impl Transport for TlsTransport {
 
     async fn close(&mut self) -> io::Result<()> {
         self.stream.shutdown().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    fn socket_option(tcp: &TcpStream, level: libc::c_int, name: libc::c_int) -> libc::c_int {
+        let mut value: libc::c_int = -1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the socket is open, and `value` and `len` describe a `c_int`.
+        let rc = unsafe {
+            libc::getsockopt(
+                tcp.as_raw_fd(),
+                level,
+                name,
+                (&mut value as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt: {}", io::Error::last_os_error());
+        value
+    }
+
+    #[tokio::test]
+    async fn dead_peer_bounds_are_set_on_the_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+
+        bound_dead_peer(&tcp).unwrap();
+
+        let tcp_opt = |name| socket_option(&tcp, libc::IPPROTO_TCP, name);
+        assert_eq!(tcp_opt(libc::TCP_USER_TIMEOUT), 45_000);
+        assert_eq!(tcp_opt(libc::TCP_KEEPIDLE), 35);
+        assert_eq!(tcp_opt(libc::TCP_KEEPINTVL), 5);
+        assert_eq!(socket_option(&tcp, libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
     }
 }
