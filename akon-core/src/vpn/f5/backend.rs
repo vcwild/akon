@@ -335,7 +335,12 @@ impl VpnBackend for NativeF5Backend {
             };
 
             // The tunnel transport is the connection left open after `/myvpn`.
-            let mut transport = match conn.into_transport() {
+            // The factory stays for the logout, which needs a fresh connection.
+            let HttpConn {
+                current: tunnel,
+                factory,
+            } = conn;
+            let mut transport = match tunnel {
                 Some(t) => t,
                 None => {
                     let _ = tx.send(LifecycleEvent::Failed {
@@ -359,8 +364,12 @@ impl VpnBackend for NativeF5Backend {
             )
             .await;
 
-            // --- Teardown: PPP Terminate-Request + HTTP logout + close ---
-            graceful_teardown(transport.as_mut(), &host, &session).await;
+            // --- Teardown: close the tunnel, log out on a stop, undo host changes ---
+            close_session(transport, factory, &host, &session.cookie_header, &reason).await;
+            // The TUN device undoes the host changes when it is dropped. That
+            // runs blocking netlink and `resolvectl` calls, so it runs on a
+            // blocking thread.
+            let _ = tokio::task::spawn_blocking(move || drop(tun)).await;
 
             shared.lock().expect("poisoned").alive = false;
             // Emit the ACTUAL reason: UserRequested (we called disconnect) vs
@@ -485,11 +494,6 @@ impl HttpConn {
                 Err(e)
             }
         }
-    }
-
-    /// Take the open connection (the tunnel transport after `/myvpn`).
-    fn into_transport(self) -> Option<Box<dyn Transport>> {
-        self.current
     }
 }
 
@@ -1026,22 +1030,60 @@ fn ppp_payload_if_ip(frame: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Gracefully tear down the session: send an LCP Terminate-Request, then the F5
-/// HTTP logout, then close the transport. Best-effort and idempotent — failures
-/// are ignored since we are shutting down anyway.
-async fn graceful_teardown(transport: &mut dyn Transport, host: &str, session: &Session) {
-    // 1. PPP LCP Terminate-Request.
-    let term = lcp_terminate_request(0xfe);
-    let wire = f5_encap(&crate::vpn::f5::ppp::build_ncp_frame(&term));
-    let _ = transport.send(&wire).await;
+/// How long the old tunnel connection gets to send the LCP Terminate-Request
+/// and close. It may sit on a dead path.
+const CLOSE_DEADLINE: Duration = Duration::from_secs(1);
 
-    // 2. F5 HTTP logout (best-effort, short timeout so teardown can't hang).
+/// How long the logout at a stop may take, over a fresh connection.
+const LOGOUT_DEADLINE: Duration = Duration::from_secs(3);
+
+/// Close the tunnel connection. On a stop, also end the session on the server.
+///
+/// After `/myvpn` the tunnel connection carries PPP, so the server would not
+/// read an HTTP logout sent on it. The logout goes over a fresh connection from
+/// `factory`. A tunnel that dropped on its own keeps its session, so a later
+/// connection can resume it.
+async fn close_session(
+    mut transport: Box<dyn Transport>,
+    factory: Option<Box<dyn TransportFactory>>,
+    host: &str,
+    cookie_header: &str,
+    reason: &crate::vpn::backend::DisconnectReason,
+) {
+    let stop = reason.is_user_requested();
+    let _ = tokio::time::timeout(CLOSE_DEADLINE, async {
+        if stop {
+            let term = lcp_terminate_request(0xfe);
+            let wire = f5_encap(&crate::vpn::f5::ppp::build_ncp_frame(&term));
+            let _ = transport.send(&wire).await;
+        }
+        let _ = transport.close().await;
+    })
+    .await;
+    drop(transport);
+
+    let Some(factory) = factory.filter(|_| stop) else {
+        return;
+    };
     let logout = HttpRequest::get("/vdesk/hangup.php3?hangup_error=1", host)
-        .with_header("Cookie", &session.cookie_header);
-    let _ = tokio::time::timeout(Duration::from_secs(3), send_request(transport, &logout)).await;
-
-    // 3. Close the transport.
-    let _ = transport.close().await;
+        .with_header("Cookie", cookie_header);
+    let result = tokio::time::timeout(LOGOUT_DEADLINE, async move {
+        let mut fresh = factory
+            .connect()
+            .await
+            .map_err(|e| F5Error::MalformedHttp(format!("connect failed: {e}")))?;
+        let response = send_request(fresh.as_mut(), &logout).await;
+        let _ = fresh.close().await;
+        response
+    })
+    .await;
+    match result {
+        Ok(Ok(response)) => {
+            tracing::info!(status = response.status, "logged out of the VPN session")
+        }
+        Ok(Err(e)) => tracing::warn!("logout failed: {e}"),
+        Err(_) => tracing::warn!("logout got no answer within {LOGOUT_DEADLINE:?}"),
+    }
 }
 
 /// Build the `/myvpn` tunnel-upgrade path. No cookies; auth via `sess` + `Z`.
@@ -1191,6 +1233,158 @@ async fn send_all(transport: &mut dyn Transport, data: &[u8]) -> Result<(), F5Er
 mod tests {
     use super::*;
     use crate::vpn::f5::config::F5Options;
+
+    /// Opens in-memory connections and hands the server ends to the test.
+    #[cfg(feature = "test-actors")]
+    struct PeerFactory {
+        peers: mpsc::UnboundedSender<crate::vpn::testkit::transport::MemoryTransport>,
+    }
+
+    #[cfg(feature = "test-actors")]
+    impl PeerFactory {
+        fn new() -> (
+            Self,
+            UnboundedReceiver<crate::vpn::testkit::transport::MemoryTransport>,
+        ) {
+            let (peers, rx) = mpsc::unbounded_channel();
+            (Self { peers }, rx)
+        }
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[async_trait::async_trait]
+    impl TransportFactory for PeerFactory {
+        async fn connect(&self) -> std::io::Result<Box<dyn Transport>> {
+            let (client, server) = crate::vpn::testkit::transport::MemoryTransport::pair();
+            let _ = self.peers.send(server);
+            Ok(Box::new(client))
+        }
+    }
+
+    /// A connection on a dead path: every send and close waits forever.
+    #[cfg(feature = "test-actors")]
+    struct StuckTransport;
+
+    #[cfg(feature = "test-actors")]
+    #[async_trait::async_trait]
+    impl Transport for StuckTransport {
+        async fn send(&mut self, _data: &[u8]) -> std::io::Result<()> {
+            std::future::pending().await
+        }
+        async fn recv(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            std::future::pending().await
+        }
+        async fn close(&mut self) -> std::io::Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[cfg(feature = "test-actors")]
+    async fn read_request(peer: &mut dyn Transport) -> String {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !request.ends_with(b"\r\n\r\n") {
+            let n = peer.recv(&mut buf).await.unwrap();
+            assert!(n > 0, "the client closed before the request ended");
+            request.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(request).unwrap()
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn a_stop_logs_out_over_a_fresh_connection() {
+        use crate::vpn::backend::DisconnectReason;
+        use crate::vpn::testkit::transport::MemoryTransport;
+
+        let (tunnel, mut tunnel_peer) = MemoryTransport::pair();
+        let (factory, mut fresh) = PeerFactory::new();
+        let server = tokio::spawn(async move {
+            let mut peer = fresh.recv().await.expect("a fresh connection");
+            let request = read_request(&mut peer).await;
+            peer.send(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            request
+        });
+
+        close_session(
+            Box::new(tunnel),
+            Some(Box::new(factory)),
+            "vpn.example.com",
+            "MRHSession=abc",
+            &DisconnectReason::UserRequested,
+        )
+        .await;
+
+        let request = server.await.unwrap();
+        assert!(
+            request.starts_with("GET /vdesk/hangup.php3?hangup_error=1 HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(request.contains("Cookie: MRHSession=abc\r\n"), "{request}");
+        let mut buf = [0u8; 256];
+        let n = tunnel_peer.recv(&mut buf).await.unwrap();
+        let frame = crate::vpn::f5::framing::f5_decap(&buf[..n]).unwrap();
+        let term = crate::vpn::f5::ppp::parse_ppp_frame(&frame[0]).unwrap();
+        assert_eq!(
+            term.code,
+            crate::vpn::f5::ppp::TERMREQ,
+            "the tunnel gets an LCP Terminate-Request"
+        );
+        assert_eq!(
+            tunnel_peer.recv(&mut buf).await.unwrap(),
+            0,
+            "then the tunnel closes"
+        );
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn a_dropped_tunnel_keeps_its_session() {
+        use crate::vpn::backend::DisconnectReason;
+        use crate::vpn::testkit::transport::MemoryTransport;
+
+        let (tunnel, _tunnel_peer) = MemoryTransport::pair();
+        let (factory, mut fresh) = PeerFactory::new();
+
+        close_session(
+            Box::new(tunnel),
+            Some(Box::new(factory)),
+            "vpn.example.com",
+            "MRHSession=abc",
+            &DisconnectReason::ServerClosed,
+        )
+        .await;
+
+        assert!(fresh.try_recv().is_err(), "no logout after a drop");
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_on_a_dead_path_ends_within_its_deadlines() {
+        use crate::vpn::backend::DisconnectReason;
+
+        let (factory, mut fresh) = PeerFactory::new();
+        let _held = tokio::spawn(async move {
+            let mut silent = Vec::new();
+            while let Some(peer) = fresh.recv().await {
+                silent.push(peer);
+            }
+        });
+        let started = tokio::time::Instant::now();
+
+        close_session(
+            Box::new(StuckTransport),
+            Some(Box::new(factory)),
+            "vpn.example.com",
+            "MRHSession=abc",
+            &DisconnectReason::UserRequested,
+        )
+        .await;
+
+        assert_eq!(started.elapsed(), CLOSE_DEADLINE + LOGOUT_DEADLINE);
+    }
 
     #[test]
     fn the_pin_address_comes_from_a_literal_ip_only() {
