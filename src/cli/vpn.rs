@@ -137,6 +137,7 @@ async fn run_vpn_on_native(
     state_path: &std::path::Path,
     reconnection: Option<akon_core::vpn::reconnection::ReconnectionPolicy>,
 ) -> Result<(), AkonError> {
+    let mut stop = StopSignal::new()?;
     let (mut backend, mut events) = native_connect_once(config, state_path, true).await?;
 
     println!(
@@ -150,11 +151,19 @@ async fn run_vpn_on_native(
     // Without a policy we still watch the event stream so we exit promptly when
     // the tunnel drops (rather than hanging on a dead tunnel). Ctrl-C always wins.
     if let Some(policy) = reconnection {
-        native_supervise(config, state_path, &policy, &mut backend, &mut events).await;
+        native_supervise(
+            config,
+            state_path,
+            &policy,
+            &mut stop,
+            &mut backend,
+            &mut events,
+        )
+        .await;
     } else {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("\n{} Disconnecting (Ctrl-C)...", "[..]".bright_yellow());
+            _ = stop.recv() => {
+                println!("\n{} Disconnecting...", "[..]".bright_yellow());
             }
             _ = async {
                 // Drain events; exit when the backend disconnects/fails or the
@@ -173,13 +182,74 @@ async fn run_vpn_on_native(
         }
     }
 
-    let _ = akon_core::vpn::backend::VpnBackend::disconnect(&mut backend);
-    // Give the in-process data-plane task a moment to drop the TUN + restore
-    // routes before the process exits.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop_session(&mut backend, &mut events).await;
     let _ = fs::remove_file(state_path);
     println!("{} VPN disconnected", "[OK]".bright_green().bold());
     Ok(())
+}
+
+/// Resolves when the user stops the supervisor: Ctrl-C, or SIGTERM from
+/// `akon vpn off`.
+#[cfg(target_os = "linux")]
+struct StopSignal {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
+#[cfg(target_os = "linux")]
+impl StopSignal {
+    fn new() -> Result<Self, AkonError> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let listen = |kind| {
+            signal(kind).map_err(|e| {
+                AkonError::Vpn(VpnError::ConnectionFailed {
+                    reason: format!("cannot listen for stop signals: {e}"),
+                })
+            })
+        };
+        Ok(Self {
+            interrupt: listen(SignalKind::interrupt())?,
+            terminate: listen(SignalKind::terminate())?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => info!("Ctrl-C received; stopping"),
+            _ = self.terminate.recv() => info!("SIGTERM received; stopping"),
+        }
+    }
+}
+
+/// How long a stop waits for the session to log out and undo its host changes.
+/// `akon vpn off` sends SIGKILL after 15 s, so this stays below that.
+#[cfg(target_os = "linux")]
+const STOP_DEADLINE: Duration = Duration::from_secs(14);
+
+/// Stop the session and wait until it has logged out and undone its host
+/// changes. When it runs out of time, akon replays the teardown plan itself.
+#[cfg(target_os = "linux")]
+async fn stop_session(
+    backend: &mut akon_core::vpn::f5::NativeF5Backend,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<akon_core::vpn::backend::LifecycleEvent>,
+) {
+    use akon_core::vpn::backend::{LifecycleEvent, VpnBackend};
+    use akon_core::vpn::f5::teardown::teardown_host;
+
+    let _ = VpnBackend::disconnect(backend);
+    let finished = tokio::time::timeout(STOP_DEADLINE, async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, LifecycleEvent::Disconnected { .. }) {
+                return;
+            }
+        }
+    })
+    .await;
+    if finished.is_err() {
+        warn!("the session did not finish its teardown within {STOP_DEADLINE:?}; replaying the teardown plan");
+        let plan = backend.teardown_plan();
+        let _ = tokio::task::spawn_blocking(move || teardown_host(&plan)).await;
+    }
 }
 
 /// Choose the password for a connect attempt.
@@ -379,6 +449,7 @@ async fn native_supervise(
     config: &akon_core::config::VpnConfig,
     state_path: &std::path::Path,
     policy: &akon_core::vpn::reconnection::ReconnectionPolicy,
+    stop: &mut StopSignal,
     backend: &mut akon_core::vpn::f5::NativeF5Backend,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<akon_core::vpn::backend::LifecycleEvent>,
 ) {
@@ -401,10 +472,7 @@ async fn native_supervise(
         // Wait for the FIRST of: a lifecycle event (immediate reaction), the
         // health-check interval elapsing, or Ctrl-C.
         let trigger = tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("Ctrl-C received, stopping native supervision");
-                return;
-            }
+            _ = stop.recv() => return,
             ev = events.recv() => SuperviseTrigger::Event(ev),
             _ = tokio::time::sleep(interval) => SuperviseTrigger::HealthTick,
         };
@@ -483,12 +551,9 @@ async fn native_supervise(
         let multiplier: u64 = policy.backoff_multiplier.max(1) as u64;
         let mut reconnected = false;
         for attempt in 1..=policy.max_attempts {
-            // Allow Ctrl-C to interrupt the backoff wait.
+            // A stop interrupts the backoff wait.
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    info!("Ctrl-C during reconnect backoff; stopping");
-                    return;
-                }
+                _ = stop.recv() => return,
                 _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
             }
             // initial = false: regenerate a fresh OTP for every reconnect.
@@ -679,6 +744,11 @@ pub async fn run_vpn_off() -> Result<(), AkonError> {
     }
 }
 
+/// How long `vpn off` waits for the supervisor to stop cleanly before it
+/// sends SIGKILL.
+#[cfg(target_os = "linux")]
+const SUPERVISOR_STOP_WAIT: Duration = Duration::from_secs(15);
+
 /// Tear down the native session and restore host networking from the persisted
 /// plan (works even after a SIGKILL of the supervising process).
 #[cfg(target_os = "linux")]
@@ -698,35 +768,25 @@ async fn run_vpn_off_native(
             .bold()
     );
 
-    // 1) Ask the supervising process (if still alive) to stop, so it isn't
-    //    racing us re-installing routes while we tear them down. Best-effort.
+    // 1) Ask the supervisor to stop. It logs the session out and undoes its
+    //    host changes. If it has not exited after 15 s, it is stuck, so akon
+    //    kills it and step 2 undoes the host changes instead.
     if let Some(pid) = state.get("pid").and_then(|p| p.as_u64()) {
         let pid = Pid::from_raw(pid as i32);
-        let alive = std::process::Command::new("ps")
-            .args(["-p", &pid.as_raw().to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if alive {
-            info!(
-                pid = pid.as_raw(),
-                "signalling native VPN supervisor to stop"
-            );
+        let alive = |pid| kill(pid, None).is_ok();
+        if alive(pid) {
+            info!(pid = pid.as_raw(), "asking the VPN supervisor to stop");
             let _ = kill(pid, Signal::SIGTERM);
-            for _ in 0..10 {
-                tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-                let still = std::process::Command::new("ps")
-                    .args(["-p", &pid.as_raw().to_string()])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !still {
-                    break;
-                }
+            let deadline = tokio::time::Instant::now() + SUPERVISOR_STOP_WAIT;
+            while alive(pid) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if alive(pid) {
+                warn!(
+                    pid = pid.as_raw(),
+                    "the VPN supervisor did not stop within {SUPERVISOR_STOP_WAIT:?}; killing it"
+                );
+                let _ = kill(pid, Signal::SIGKILL);
             }
         }
     }
