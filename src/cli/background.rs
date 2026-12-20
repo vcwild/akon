@@ -187,7 +187,7 @@ mod imp {
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::run_vpn_on_background;
+pub use imp::{run_vpn_on_background, vpn_log_path};
 
 /// Write the connect result to the ready file so the parent process (which
 /// spawned us as a background child) can read it and print the summary.

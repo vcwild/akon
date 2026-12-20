@@ -168,7 +168,6 @@ async fn run_vpn_on_native(
             Ok(())
         }
         Err(e) => {
-            error!("recovery gave up: {e}");
             eprintln!(
                 "{} {}",
                 "[ERROR]".bright_red().bold(),
@@ -344,7 +343,10 @@ async fn native_connect_once(
                     "server": config.server,
                     "teardown_plan": teardown_plan,
                 });
-                let _ = fs::write(state_path, state.to_string());
+                let _ = crate::cli::supervision::write_atomic(state_path, &state.to_string());
+                let _ = fs::remove_file(crate::cli::supervision::last_stop_path(
+                    &crate::cli::background::vpn_log_path(),
+                ));
 
                 // Signal the parent (if we are running as a background child)
                 // so it can print the summary and return the terminal.
@@ -411,11 +413,15 @@ use akon_core::vpn::f5::netwatch::NetChange;
 /// session or a failed health check starts recovery on the ladder. While the
 /// physical network is down, recovery waits for it. When the network comes
 /// back after a fault, a sleep or with the tunnel connection's local address
-/// gone, recovery starts at once. The ladder: resume the session over a new connection first, and
-/// log in again only when the server refuses the resume. Returns an error when
-/// recovery gives up, after an authentication rejection or after
-/// [`MAX_FAILURES`](akon_core::vpn::recovery::MAX_FAILURES) failed attempts in
-/// a row.
+/// gone, recovery starts at once. The ladder resumes the session over a new
+/// connection first, and logs in again only when the server refuses the
+/// resume. Returns an error when recovery gives up, after an authentication
+/// rejection or after [`MAX_FAILURES`](akon_core::vpn::recovery::MAX_FAILURES)
+/// failed attempts in a row.
+///
+/// The supervisor keeps its phase and a heartbeat in the state file, so other
+/// akon processes can tell whether it is connected, recovering, waiting for
+/// the network or frozen. SIGUSR1 makes a recovery's next attempt start now.
 #[cfg(target_os = "linux")]
 async fn native_supervise(
     config: &akon_core::config::VpnConfig,
@@ -441,7 +447,7 @@ async fn native_supervise(
         }
         checker
     });
-    let (interval, threshold) = policy
+    let (health_every, threshold) = policy
         .map(|policy| {
             (
                 Duration::from_secs(policy.health_check_interval_secs.max(1)),
@@ -451,17 +457,49 @@ async fn native_supervise(
         .unwrap_or((Duration::from_secs(3600), u32::MAX));
     let mut health_failures = 0u32;
     let mut ladder = Ladder::new(std::time::Instant::now());
-    let mut net = Network::watch(backend);
-    let mut clock = akon_core::vpn::f5::netwatch::SleepClock::new();
+    let hurry = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+        .map_err(|e| {
+            AkonError::Vpn(VpnError::ConnectionFailed {
+                reason: format!("cannot listen for SIGUSR1: {e}"),
+            })
+        })?;
+    let net = Network::watch(backend);
+    let mut beat = tokio::time::interval(HEARTBEAT_EVERY);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut sup = Supervisor {
+        config,
+        state_path,
+        stop,
+        secrets,
+        backend,
+        events,
+        net,
+        record: Supervision::new(state_path),
+        hurry,
+        beat,
+        clock: akon_core::vpn::f5::netwatch::SleepClock::new(),
+    };
+    sup.record.enter(match sup.net.is_up() {
+        true => Phase::Connected,
+        false => Phase::WaitingForNetwork,
+    });
     // A fault that came while the network was down, kept for its return.
     let mut waiting: Option<String> = None;
 
     loop {
         let trigger = tokio::select! {
-            _ = stop.recv() => return Ok(()),
-            ev = events.recv() => SuperviseTrigger::Event(ev),
-            _ = tokio::time::sleep(interval) => SuperviseTrigger::HealthTick,
-            change = net.next() => SuperviseTrigger::Network(change),
+            _ = sup.stop.recv() => return Ok(()),
+            ev = sup.events.recv() => SuperviseTrigger::Event(ev),
+            _ = tokio::time::sleep(health_every) => SuperviseTrigger::HealthTick,
+            change = sup.net.next() => SuperviseTrigger::Network(change),
+            _ = sup.beat.tick() => {
+                sup.record.beat();
+                continue;
+            }
+            _ = sup.hurry.recv() => {
+                debug!("SIGUSR1 with no recovery in progress");
+                continue;
+            }
         };
 
         let cause = match trigger {
@@ -495,10 +533,11 @@ async fn native_supervise(
             }
             SuperviseTrigger::Network(NetChange::Down) => {
                 info!("the physical network is down; recovery waits for it");
+                sup.record.enter(Phase::WaitingForNetwork);
                 continue;
             }
             SuperviseTrigger::Network(NetChange::Up { slept, addresses }) => {
-                let address_gone = match backend.local_ip() {
+                let address_gone = match sup.backend.local_ip() {
                     Some(std::net::IpAddr::V4(ip)) => !addresses.contains(&ip),
                     _ => false,
                 };
@@ -510,18 +549,20 @@ async fn native_supervise(
                     }
                     (None, None, false) => {
                         info!("the physical network is up");
+                        sup.record.enter(Phase::Connected);
                         continue;
                     }
                 }
             }
         };
 
-        if !net.is_up() {
+        if !sup.net.is_up() {
             info!("{cause}; waiting for the physical network");
+            sup.record.enter(Phase::WaitingForNetwork);
             waiting = Some(cause);
             continue;
         }
-        let cause = match clock.slept() {
+        let cause = match sup.clock.slept() {
             Some(slept) => format!("{cause}, after the host slept {} s", slept.as_secs()),
             None => cause,
         };
@@ -531,23 +572,227 @@ async fn native_supervise(
             "[RECONNECT]".bright_yellow(),
             format!("Recovering: {cause}").bright_yellow()
         );
-        if !recover(
-            &mut ladder,
-            config,
-            state_path,
-            stop,
-            secrets,
-            backend,
-            events,
-            &mut net,
-        )
-        .await?
-        {
+        if !sup.recover(&mut ladder, &cause).await? {
             return Ok(());
         }
         // A login brings a new tun, so watch the network for that one.
-        net = Network::watch(backend);
+        sup.net = Network::watch(sup.backend);
         health_failures = 0;
+    }
+}
+
+#[cfg(target_os = "linux")]
+use crate::cli::supervision::{Phase, Supervision, HEARTBEAT_EVERY};
+
+/// The supervisor's parts that recovery works with.
+#[cfg(target_os = "linux")]
+struct Supervisor<'a> {
+    config: &'a akon_core::config::VpnConfig,
+    state_path: &'a std::path::Path,
+    stop: &'a mut StopSignal,
+    secrets: &'a LoginSecrets,
+    backend: &'a mut akon_core::vpn::f5::NativeF5Backend,
+    events: &'a mut tokio::sync::mpsc::UnboundedReceiver<akon_core::vpn::backend::LifecycleEvent>,
+    net: Network,
+    record: Supervision,
+    /// SIGUSR1: start the next recovery attempt now.
+    hurry: tokio::signal::unix::Signal,
+    beat: tokio::time::Interval,
+    clock: akon_core::vpn::f5::netwatch::SleepClock,
+}
+
+/// How one recovery attempt ended.
+#[cfg(target_os = "linux")]
+enum Attempt {
+    /// The tunnel carries traffic again.
+    Recovered,
+    /// A stop came first.
+    Stopped,
+    /// The attempt did not bring the tunnel back, for this reason.
+    Missed(&'static str),
+}
+
+/// Wait for `work` and keep the heartbeat going meanwhile.
+#[cfg(target_os = "linux")]
+async fn beating<F: std::future::Future>(
+    record: &mut Supervision,
+    beat: &mut tokio::time::Interval,
+    work: F,
+) -> F::Output {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            out = &mut work => return out,
+            _ = beat.tick() => record.beat(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Supervisor<'_> {
+    /// Climb the recovery ladder until the tunnel carries traffic again.
+    /// Returns `Ok(true)` once it does and `Ok(false)` on a stop. No attempt
+    /// starts while the physical network is down, and a resume starts at once
+    /// when it returns.
+    async fn recover(
+        &mut self,
+        ladder: &mut akon_core::vpn::recovery::Ladder,
+        cause: &str,
+    ) -> Result<bool, AkonError> {
+        use akon_core::vpn::recovery::{Rung, Step, MAX_FAILURES};
+
+        let started = std::time::Instant::now();
+        let mut steps: Vec<String> = Vec::new();
+        loop {
+            if !self.net.is_up() {
+                info!("waiting for the physical network");
+                self.record.enter(Phase::WaitingForNetwork);
+                while !self.net.is_up() {
+                    tokio::select! {
+                        _ = self.stop.recv() => return Ok(false),
+                        _ = self.net.next() => {}
+                        _ = self.beat.tick() => self.record.beat(),
+                    }
+                }
+                info!("the physical network is back");
+                ladder.network_back();
+            }
+            let now = std::time::Instant::now();
+            match ladder.next(now, jitter()) {
+                Step::Stop => {
+                    return Err(
+                        self.give_up(&format!("{MAX_FAILURES} recovery attempts failed in a row"))
+                    )
+                }
+                Step::Wait(gap) => {
+                    debug!("next recovery attempt in {gap:?}");
+                    let wake = tokio::time::sleep(gap);
+                    tokio::pin!(wake);
+                    loop {
+                        tokio::select! {
+                            _ = self.stop.recv() => return Ok(false),
+                            _ = &mut wake => break,
+                            change = self.net.next() => {
+                                if matches!(change, NetChange::Up { .. }) {
+                                    info!("the physical network changed; trying again now");
+                                    ladder.network_back();
+                                }
+                                break;
+                            }
+                            _ = self.hurry.recv() => {
+                                info!("SIGUSR1: trying again now");
+                                ladder.hurry();
+                                break;
+                            }
+                            _ = self.beat.tick() => self.record.beat(),
+                        }
+                    }
+                }
+                Step::Attempt(rung) => {
+                    self.record.enter(Phase::Recovering {
+                        reason: cause.to_string(),
+                        attempt: ladder.failures() + 1,
+                    });
+                    ladder.started(rung, now);
+                    let (name, outcome) = match rung {
+                        Rung::Resume => ("resume", self.try_resume(ladder).await),
+                        Rung::Login => ("login", self.try_login(ladder).await?),
+                    };
+                    let took = now.elapsed().as_secs_f64();
+                    match outcome {
+                        Attempt::Recovered => {
+                            steps.push(format!("{name} {took:.1}s ok"));
+                            let total = started.elapsed();
+                            info!(
+                                signal = %cause,
+                                rung = name,
+                                outcome = "recovered",
+                                total_ms = total.as_millis() as u64,
+                                steps = %steps.join(", "),
+                                "recovered the tunnel"
+                            );
+                            self.record.recovered(cause, name, total);
+                            return Ok(true);
+                        }
+                        Attempt::Stopped => return Ok(false),
+                        Attempt::Missed(why) => steps.push(format!("{name} {took:.1}s {why}")),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resume the session over a new connection.
+    async fn try_resume(&mut self, ladder: &mut akon_core::vpn::recovery::Ladder) -> Attempt {
+        use akon_core::vpn::f5::ResumeError;
+
+        let resumed = tokio::select! {
+            _ = self.stop.recv() => return Attempt::Stopped,
+            resumed = beating(&mut self.record, &mut self.beat, self.backend.resume()) => resumed,
+        };
+        match resumed {
+            Ok(()) => {
+                info!("resumed the session on a new connection");
+                ladder.succeeded();
+                Attempt::Recovered
+            }
+            Err(e @ ResumeError::Refused { .. }) => {
+                warn!("{e}; logging in again");
+                ladder.refused();
+                Attempt::Missed("refused")
+            }
+            Err(e @ (ResumeError::Mismatch | ResumeError::NoSession)) => {
+                info!("{e}; logging in again");
+                ladder.needs_login();
+                Attempt::Missed("needs a login")
+            }
+            Err(e) => {
+                warn!("{e}");
+                ladder.failed();
+                Attempt::Missed("failed")
+            }
+        }
+    }
+
+    /// Replace the session with a new login.
+    async fn try_login(
+        &mut self,
+        ladder: &mut akon_core::vpn::recovery::Ladder,
+    ) -> Result<Attempt, AkonError> {
+        stop_session(self.backend, self.events, false).await;
+        let login = native_connect_once(self.config, self.state_path, self.secrets);
+        match beating(&mut self.record, &mut self.beat, login).await {
+            Ok((backend, events)) => {
+                info!("logged in again with a new session");
+                *self.backend = backend;
+                *self.events = events;
+                ladder.succeeded();
+                Ok(Attempt::Recovered)
+            }
+            Err(AkonError::Vpn(VpnError::AuthenticationFailed)) => {
+                Err(self.give_up("the server rejected the credentials"))
+            }
+            Err(e) => {
+                warn!("login failed: {e}");
+                ladder.failed();
+                Ok(Attempt::Missed("failed"))
+            }
+        }
+    }
+
+    /// Record why recovery stopped, tell the user once, and return the error.
+    fn give_up(&self, reason: &str) -> AkonError {
+        use crate::cli::supervision::{last_stop_path, notify, write_last_stop};
+
+        error!(reason, "recovery gave up");
+        let path = last_stop_path(&crate::cli::background::vpn_log_path());
+        if let Err(e) = write_last_stop(&path, reason) {
+            warn!("cannot write {}: {e}", path.display());
+        }
+        notify("akon VPN stopped", reason);
+        AkonError::Vpn(VpnError::ConnectionFailed {
+            reason: reason.to_string(),
+        })
     }
 }
 
@@ -589,107 +834,6 @@ impl Network {
     }
 }
 
-/// Climb the recovery ladder until the tunnel carries traffic again. Returns
-/// `Ok(true)` once it does and `Ok(false)` on a stop. No attempt starts while
-/// the physical network is down, and a resume starts at once when it returns.
-#[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
-async fn recover(
-    ladder: &mut akon_core::vpn::recovery::Ladder,
-    config: &akon_core::config::VpnConfig,
-    state_path: &std::path::Path,
-    stop: &mut StopSignal,
-    secrets: &LoginSecrets,
-    backend: &mut akon_core::vpn::f5::NativeF5Backend,
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<akon_core::vpn::backend::LifecycleEvent>,
-    net: &mut Network,
-) -> Result<bool, AkonError> {
-    use akon_core::vpn::f5::ResumeError;
-    use akon_core::vpn::recovery::{Rung, Step, MAX_FAILURES};
-
-    let give_up = |reason: String| AkonError::Vpn(VpnError::ConnectionFailed { reason });
-    loop {
-        if !net.is_up() {
-            info!("waiting for the physical network");
-            while !net.is_up() {
-                tokio::select! {
-                    _ = stop.recv() => return Ok(false),
-                    _ = net.next() => {}
-                }
-            }
-            info!("the physical network is back");
-            ladder.network_back();
-        }
-        let now = std::time::Instant::now();
-        match ladder.next(now, jitter()) {
-            Step::Stop => {
-                return Err(give_up(format!(
-                    "{MAX_FAILURES} recovery attempts failed in a row"
-                )))
-            }
-            Step::Wait(gap) => {
-                debug!("next recovery attempt in {gap:?}");
-                tokio::select! {
-                    _ = stop.recv() => return Ok(false),
-                    _ = tokio::time::sleep(gap) => {}
-                    change = net.next() => {
-                        if matches!(change, NetChange::Up { .. }) {
-                            info!("the physical network changed; trying again now");
-                            ladder.network_back();
-                        }
-                    }
-                }
-            }
-            Step::Attempt(Rung::Resume) => {
-                ladder.started(Rung::Resume, now);
-                let resumed = tokio::select! {
-                    _ = stop.recv() => return Ok(false),
-                    resumed = backend.resume() => resumed,
-                };
-                match resumed {
-                    Ok(()) => {
-                        info!("resumed the session on a new connection");
-                        ladder.succeeded();
-                        return Ok(true);
-                    }
-                    Err(e @ ResumeError::Refused { .. }) => {
-                        warn!("{e}; logging in again");
-                        ladder.refused();
-                    }
-                    Err(e @ (ResumeError::Mismatch | ResumeError::NoSession)) => {
-                        info!("{e}; logging in again");
-                        ladder.needs_login();
-                    }
-                    Err(e) => {
-                        warn!("{e}");
-                        ladder.failed();
-                    }
-                }
-            }
-            Step::Attempt(Rung::Login) => {
-                ladder.started(Rung::Login, now);
-                stop_session(backend, events, false).await;
-                match native_connect_once(config, state_path, secrets).await {
-                    Ok((new_backend, new_events)) => {
-                        info!("logged in again with a new session");
-                        *backend = new_backend;
-                        *events = new_events;
-                        ladder.succeeded();
-                        return Ok(true);
-                    }
-                    Err(AkonError::Vpn(VpnError::AuthenticationFailed)) => {
-                        return Err(give_up("the server rejected the credentials".into()));
-                    }
-                    Err(e) => {
-                        warn!("login failed: {e}");
-                        ladder.failed();
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// A random value from -1 to 1 for the ladder's jitter, taken from the clock.
 #[cfg(target_os = "linux")]
 fn jitter() -> f64 {
@@ -723,63 +867,102 @@ async fn run_vpn_on_native(
 pub async fn run_vpn_on(force: bool, foreground: bool) -> Result<(), AkonError> {
     let state_path = state_file_path();
 
-    // Handle an existing connection: if a live akon VPN process is recorded,
-    // either refuse (already connected) or, with --force, tear it down first.
-    if state_path.exists() {
-        if let Ok(state_content) = fs::read_to_string(&state_path) {
-            if let Ok(state) = serde_json::from_str::<serde_json::Value>(&state_content) {
-                if let Some(pid) = state.get("pid").and_then(|p| p.as_u64()) {
-                    let process_running = std::process::Command::new("ps")
-                        .args(["-p", &pid.to_string()])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-
-                    if process_running {
-                        if force {
-                            info!(
-                                "Force flag set, disconnecting existing connection and resetting"
-                            );
-                            println!(
-                                "{} {}",
-                                "[FORCE]".bright_yellow(),
-                                "Force reconnection requested - disconnecting first..."
-                                    .bright_yellow()
-                            );
-                            // The supervising process owns the TUN; signal it to
-                            // stop so its Drop reverts host config, then clear state.
-                            let _ = run_vpn_off().await;
-                        } else {
-                            println!(
-                                "{} {}",
-                                "[OK]".bright_green().bold(),
-                                "VPN is already connected".bright_green()
-                            );
-                            if let Some(ip) = state.get("ip") {
-                                println!(
-                                    "   {} {}",
-                                    "IP address:".bright_white(),
-                                    ip.as_str().unwrap_or("unknown").bright_cyan().bold()
-                                );
-                            }
-                            println!(
-                                "\n   {} {} to see full status",
-                                "Run".dimmed(),
-                                "akon vpn status".bright_cyan()
-                            );
-                            return Ok(());
-                        }
-                    } else {
-                        info!("Found stale connection state (PID {pid}), cleaning up");
-                        println!(
-                            "{} {}",
-                            "[WARN]".bright_yellow(),
-                            "Cleaning up stale connection...".dimmed()
-                        );
-                        let _ = fs::remove_file(&state_path);
+    // Handle an existing session by what its supervisor is doing.
+    if let Some(state) = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+    {
+        if let Some(pid) = state.get("pid").and_then(|p| p.as_u64()) {
+            match (supervisor_verdict(&state, pid), force) {
+                (None, _) => {
+                    info!("Found stale connection state (PID {pid}), cleaning up");
+                    println!(
+                        "{} {}",
+                        "[WARN]".bright_yellow(),
+                        "Cleaning up stale connection...".dimmed()
+                    );
+                    let _ = fs::remove_file(&state_path);
+                }
+                (Some(_), true) => {
+                    info!("Force flag set, disconnecting existing connection and resetting");
+                    println!(
+                        "{} {}",
+                        "[FORCE]".bright_yellow(),
+                        "Force reconnection requested - disconnecting first...".bright_yellow()
+                    );
+                    let _ = run_vpn_off().await;
+                }
+                (Some(SupervisorVerdict::Frozen { silent }), false) => {
+                    warn!("the supervisor (PID {pid}) wrote no heartbeat for {silent:?}; replacing it");
+                    println!(
+                        "{} {}",
+                        "[WARN]".bright_yellow(),
+                        format!(
+                            "The running akon (PID {pid}) froze {} s ago; replacing it",
+                            silent.as_secs()
+                        )
+                        .bright_yellow()
+                    );
+                    let _ = run_vpn_off().await;
+                }
+                (
+                    Some(SupervisorVerdict::Recovering {
+                        reason,
+                        since,
+                        attempt,
+                    }),
+                    false,
+                ) => {
+                    println!(
+                        "{} {}",
+                        "[RECONNECT]".bright_yellow(),
+                        format!("akon is recovering the tunnel: {reason}").bright_yellow()
+                    );
+                    println!(
+                        "   {} {} ({} ago), attempt {attempt} of {}",
+                        "Since:".bright_white(),
+                        local_time(since),
+                        ago(since),
+                        akon_core::vpn::recovery::MAX_FAILURES
+                    );
+                    // SAFETY: kill(2) only sends a signal to the recorded akon PID.
+                    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR1) } == 0 {
+                        println!("   {}", "Asked it to try again now.".dimmed());
                     }
+                    return Ok(());
+                }
+                (Some(SupervisorVerdict::WaitingForNetwork { since }), false) => {
+                    println!(
+                        "{} {}",
+                        "[WAIT]".bright_yellow(),
+                        format!(
+                            "akon is waiting for the physical network since {} ({} ago)",
+                            local_time(since),
+                            ago(since)
+                        )
+                        .bright_yellow()
+                    );
+                    return Ok(());
+                }
+                (Some(SupervisorVerdict::Connected { .. }), false) => {
+                    println!(
+                        "{} {}",
+                        "[OK]".bright_green().bold(),
+                        "VPN is already connected".bright_green()
+                    );
+                    if let Some(ip) = state.get("ip") {
+                        println!(
+                            "   {} {}",
+                            "IP address:".bright_white(),
+                            ip.as_str().unwrap_or("unknown").bright_cyan().bold()
+                        );
+                    }
+                    println!(
+                        "\n   {} {} to see full status",
+                        "Run".dimmed(),
+                        "akon vpn status".bright_cyan()
+                    );
+                    return Ok(());
                 }
             }
         }
@@ -994,6 +1177,25 @@ impl StatusRecord {
     }
 }
 
+/// What a running supervisor says about itself, or `None` when the recorded
+/// PID is no running akon process. A record from before heartbeats counts as
+/// connected.
+fn supervisor_verdict(state: &serde_json::Value, pid: u64) -> Option<SupervisorVerdict> {
+    use crate::cli::supervision::{is_akon, judge, monotonic_ms, record_in};
+
+    if !is_akon(pid) {
+        return None;
+    }
+    Some(match record_in(state) {
+        Some(record) => judge(&record, monotonic_ms()),
+        None => SupervisorVerdict::Connected {
+            last_recovery: None,
+        },
+    })
+}
+
+use crate::cli::supervision::{LastRecovery, SupervisorVerdict};
+
 /// The verdict produced by reconciling the session record against ground truth.
 #[derive(Debug, PartialEq, Eq)]
 enum StatusVerdict {
@@ -1003,7 +1205,20 @@ enum StatusVerdict {
         device: String,
         ip: Option<String>,
         connected_at: Option<String>,
+        last_recovery: Option<LastRecovery>,
     },
+    /// The supervisor is bringing the tunnel back.
+    Recovering {
+        reason: String,
+        since: chrono::DateTime<chrono::Utc>,
+        attempt: u32,
+    },
+    /// The supervisor waits for the physical network.
+    WaitingForNetwork {
+        since: chrono::DateTime<chrono::Utc>,
+    },
+    /// The supervisor lives but stopped writing its heartbeat.
+    Frozen { silent: Duration },
     /// A session is recorded but its tunnel interface is gone.
     Stale {
         reason: &'static str,
@@ -1014,15 +1229,36 @@ enum StatusVerdict {
 }
 
 /// Pure status decision: reconcile the (optional) session record against the
-/// ground-truth `interface_present` and a live interface IP. The supervising PID
-/// is intentionally NOT an input — the tunnel interface is authoritative.
+/// ground-truth `interface_present` and a live interface IP, after what a
+/// running supervisor says about itself. Without a running supervisor the
+/// tunnel interface is authoritative.
 fn evaluate_status(
     record: Option<&StatusRecord>,
     interface_present: bool,
     live_ip: Option<String>,
+    supervisor: Option<SupervisorVerdict>,
 ) -> StatusVerdict {
     let Some(rec) = record else {
         return StatusVerdict::NotConnected;
+    };
+    let last_recovery = match supervisor {
+        Some(SupervisorVerdict::Frozen { silent }) => return StatusVerdict::Frozen { silent },
+        Some(SupervisorVerdict::Recovering {
+            reason,
+            since,
+            attempt,
+        }) => {
+            return StatusVerdict::Recovering {
+                reason,
+                since,
+                attempt,
+            }
+        }
+        Some(SupervisorVerdict::WaitingForNetwork { since }) => {
+            return StatusVerdict::WaitingForNetwork { since }
+        }
+        Some(SupervisorVerdict::Connected { last_recovery }) => last_recovery,
+        None => None,
     };
     match &rec.device {
         None => StatusVerdict::Stale {
@@ -1037,6 +1273,7 @@ fn evaluate_status(
             device: device.clone(),
             ip: live_ip.or_else(|| rec.ip.clone()),
             connected_at: rec.connected_at.clone(),
+            last_recovery,
         },
     }
 }
@@ -1087,25 +1324,67 @@ fn print_status_header() {
     );
 }
 
+/// A span of time for a person: `2 days`, `1h 5min`, `3min 2s` or `40s`.
+fn human_duration(d: chrono::Duration) -> String {
+    match (d.num_days(), d.num_hours(), d.num_minutes()) {
+        (days, _, _) if days > 0 => format!("{days} days"),
+        (_, hours, minutes) if hours > 0 => format!("{hours}h {}min", minutes % 60),
+        (_, _, minutes) if minutes > 0 => format!("{minutes}min {}s", d.num_seconds() % 60),
+        _ => format!("{}s", d.num_seconds().max(0)),
+    }
+}
+
+/// How long ago `at` was.
+fn ago(at: chrono::DateTime<chrono::Utc>) -> String {
+    human_duration(chrono::Utc::now().signed_duration_since(at))
+}
+
+/// `at` in local time, as `vpn status` shows times.
+fn local_time(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.with_timezone(&chrono::Local)
+        .format("%a %Y-%m-%d %H:%M:%S %Z")
+        .to_string()
+}
+
+fn print_active(state: colored::ColoredString, detail: String) {
+    println!("    {} {} {}", "Active:".bright_white(), state, detail);
+}
+
 /// Show VPN connection status (`akon vpn status`).
 ///
-/// The native backend runs the VPN **in-process**, so "connected" is decided by
-/// the existence of the session's **tunnel interface** (the kernel's truth), not
-/// by whether a recorded PID is alive. The state file is a snapshot of the
-/// connection state machine used to look up the device and display metadata.
+/// A running supervisor's own record decides first: recovering, waiting for
+/// the network, or frozen when its heartbeat is too old. Otherwise
+/// "connected" is decided by the existence of the session's **tunnel
+/// interface** (the kernel's truth). After recovery gave up, the last stop's
+/// reason is shown.
 pub fn run_vpn_status() -> Result<(), AkonError> {
     use chrono::{DateTime, Utc};
 
     let state_path = state_file_path();
 
-    // No state file -> NotConnected (exit 1).
+    // No state file -> not connected, or stopped by recovery (exit 1).
     if !state_path.exists() {
+        let last_stop_path =
+            crate::cli::supervision::last_stop_path(&crate::cli::background::vpn_log_path());
         print_status_header();
+        match crate::cli::supervision::read_last_stop(&last_stop_path) {
+            Some(stop) => {
+                print_active(
+                    "inactive (stopped)".bright_red().bold(),
+                    format!("since {}; {} ago", local_time(stop.at), ago(stop.at)),
+                );
+                println!("    {} {}", "Reason:".bright_white(), stop.reason);
+            }
+            None => print_active(
+                "inactive (dead)".bright_red(),
+                format!("({})", "not connected".dimmed()),
+            ),
+        }
+        println!();
         println!(
-            "    {} {} ({})",
-            "Active:".bright_white(),
-            "inactive (dead)".bright_red(),
-            "not connected".dimmed()
+            "  {} Run {} to connect",
+            "[TIP]".bright_yellow(),
+            "akon vpn on".bright_cyan()
         );
         std::process::exit(1);
     }
@@ -1128,25 +1407,58 @@ pub fn run_vpn_status() -> Result<(), AkonError> {
         .map(tunnel_interface_present)
         .unwrap_or(false);
     let live_ip = record.device.as_deref().and_then(tunnel_interface_ipv4);
+    let supervisor = record.pid.and_then(|pid| supervisor_verdict(&state, pid));
 
-    match evaluate_status(Some(&record), present, live_ip) {
+    print_status_header();
+    match evaluate_status(Some(&record), present, live_ip, supervisor) {
         StatusVerdict::NotConnected => {
-            print_status_header();
-            println!(
-                "    {} {} ({})",
-                "Active:".bright_white(),
+            print_active(
                 "inactive (dead)".bright_red(),
-                "not connected".dimmed()
+                format!("({})", "not connected".dimmed()),
             );
             std::process::exit(1);
         }
-        StatusVerdict::Stale { reason, ip } => {
-            print_status_header();
+        StatusVerdict::Frozen { silent } => {
+            print_active(
+                "failed (frozen)".bright_red().bold(),
+                format!("(no heartbeat for {} s)", silent.as_secs()),
+            );
+            println!();
             println!(
-                "    {} {} ({})",
-                "Active:".bright_white(),
+                "  {} Run {} to replace the frozen supervisor",
+                "[TIP]".bright_yellow(),
+                "akon vpn on".bright_cyan()
+            );
+            std::process::exit(3);
+        }
+        StatusVerdict::Recovering {
+            reason,
+            since,
+            attempt,
+        } => {
+            print_active(
+                "active (recovering)".bright_yellow().bold(),
+                format!("since {}; {} ago", local_time(since), ago(since)),
+            );
+            println!("    {} {reason}", "Reason:".bright_white());
+            println!(
+                "   {} {attempt} of {}",
+                "Attempt:".bright_white(),
+                akon_core::vpn::recovery::MAX_FAILURES
+            );
+            Ok(())
+        }
+        StatusVerdict::WaitingForNetwork { since } => {
+            print_active(
+                "active (waiting for network)".bright_yellow().bold(),
+                format!("since {}; {} ago", local_time(since), ago(since)),
+            );
+            Ok(())
+        }
+        StatusVerdict::Stale { reason, ip } => {
+            print_active(
                 "inactive (stale)".bright_yellow().bold(),
-                reason.dimmed()
+                format!("({})", reason.dimmed()),
             );
             if let Some(ip) = ip {
                 println!("   {} {}", "Last IP:".dimmed(), ip.bright_cyan());
@@ -1163,41 +1475,18 @@ pub fn run_vpn_status() -> Result<(), AkonError> {
             device,
             ip,
             connected_at,
+            last_recovery,
         } => {
-            let connected_at_info = connected_at.and_then(|s| s.parse::<DateTime<Utc>>().ok());
-
-            let duration_str = connected_at_info.map(|connected_at| {
-                let d = Utc::now().signed_duration_since(connected_at);
-                if d.num_days() > 0 {
-                    format!("{} days", d.num_days())
-                } else if d.num_hours() > 0 {
-                    format!("{}h {}min", d.num_hours(), d.num_minutes() % 60)
-                } else if d.num_minutes() > 0 {
-                    format!("{}min {}s", d.num_minutes(), d.num_seconds() % 60)
-                } else {
-                    format!("{}s", d.num_seconds())
-                }
-            });
-            let active_since = connected_at_info
-                .map(|dt| dt.with_timezone(&chrono::Local))
-                .map(|dt| dt.format("%a %Y-%m-%d %H:%M:%S %Z").to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-
-            print_status_header();
-            if let Some(dur) = &duration_str {
-                println!(
-                    "    {} {} since {}; {} ago",
-                    "Active:".bright_white(),
-                    "active (running)".bright_green().bold(),
-                    active_since.bright_white(),
-                    dur.bright_magenta()
-                );
-            } else {
-                println!(
-                    "    {} {}",
-                    "Active:".bright_white(),
-                    "active (running)".bright_green().bold()
-                );
+            match connected_at.and_then(|s| s.parse::<DateTime<Utc>>().ok()) {
+                Some(at) => print_active(
+                    "active (connected)".bright_green().bold(),
+                    format!(
+                        "since {}; {} ago",
+                        local_time(at).bright_white(),
+                        ago(at).bright_magenta()
+                    ),
+                ),
+                None => print_active("active (connected)".bright_green().bold(), String::new()),
             }
 
             // The PID is advisory; note when the recorded owner is gone (the
@@ -1224,6 +1513,16 @@ pub fn run_vpn_status() -> Result<(), AkonError> {
                 );
             }
             println!("    {} {}", "Device:".bright_white(), device.bright_cyan());
+            if let Some(last) = last_recovery {
+                println!(
+                    "  {} {} ago: {}, by {} in {:.1} s",
+                    "Recovered:".bright_white(),
+                    ago(last.at),
+                    last.signal,
+                    last.rung,
+                    last.took_ms as f64 / 1000.0
+                );
+            }
 
             Ok(())
         }
@@ -1233,6 +1532,8 @@ pub fn run_vpn_status() -> Result<(), AkonError> {
 #[cfg(test)]
 mod status_tests {
     use super::{evaluate_status, StatusRecord, StatusVerdict};
+    use crate::cli::supervision::SupervisorVerdict;
+    use std::time::Duration;
 
     fn record(device: Option<&str>, ip: Option<&str>, pid: Option<u64>) -> StatusRecord {
         StatusRecord {
@@ -1246,12 +1547,12 @@ mod status_tests {
     #[test]
     fn no_record_is_not_connected() {
         assert_eq!(
-            evaluate_status(None, false, None),
+            evaluate_status(None, false, None, None),
             StatusVerdict::NotConnected
         );
         // Even if some interface happens to be present, no record => not connected.
         assert_eq!(
-            evaluate_status(None, true, Some("1.2.3.4".into())),
+            evaluate_status(None, true, Some("1.2.3.4".into()), None),
             StatusVerdict::NotConnected
         );
     }
@@ -1259,13 +1560,14 @@ mod status_tests {
     #[test]
     fn record_with_present_interface_is_connected_live_ip_preferred() {
         let rec = record(Some("tun0"), Some("10.0.0.1"), Some(1234));
-        let v = evaluate_status(Some(&rec), true, Some("10.20.30.40".into()));
+        let v = evaluate_status(Some(&rec), true, Some("10.20.30.40".into()), None);
         assert_eq!(
             v,
             StatusVerdict::Connected {
                 device: "tun0".into(),
                 ip: Some("10.20.30.40".into()), // live IP preferred over recorded
                 connected_at: Some("2026-01-01T00:00:00Z".into()),
+                last_recovery: None,
             }
         );
     }
@@ -1273,7 +1575,7 @@ mod status_tests {
     #[test]
     fn record_with_present_interface_falls_back_to_recorded_ip() {
         let rec = record(Some("tun0"), Some("10.0.0.1"), None);
-        let v = evaluate_status(Some(&rec), true, None);
+        let v = evaluate_status(Some(&rec), true, None, None);
         match v {
             StatusVerdict::Connected { ip, .. } => assert_eq!(ip, Some("10.0.0.1".into())),
             other => panic!("expected Connected, got {other:?}"),
@@ -1284,7 +1586,7 @@ mod status_tests {
     fn record_with_absent_interface_is_stale() {
         let rec = record(Some("tun0"), Some("10.0.0.1"), Some(1234));
         assert_eq!(
-            evaluate_status(Some(&rec), false, None),
+            evaluate_status(Some(&rec), false, None, None),
             StatusVerdict::Stale {
                 reason: "tunnel interface no longer present",
                 ip: Some("10.0.0.1".into()),
@@ -1296,7 +1598,7 @@ mod status_tests {
     fn record_without_device_is_stale() {
         let rec = record(None, Some("10.0.0.1"), Some(1234));
         assert_eq!(
-            evaluate_status(Some(&rec), false, None),
+            evaluate_status(Some(&rec), false, None, None),
             StatusVerdict::Stale {
                 reason: "no tunnel device recorded",
                 ip: Some("10.0.0.1".into()),
@@ -1310,14 +1612,90 @@ mod status_tests {
         // Interface present + (any) pid => Connected.
         let with_dead_pid = record(Some("tun0"), Some("10.0.0.1"), Some(999999));
         assert!(matches!(
-            evaluate_status(Some(&with_dead_pid), true, None),
+            evaluate_status(Some(&with_dead_pid), true, None, None),
             StatusVerdict::Connected { .. }
         ));
         // Interface absent + (any) pid => Stale.
         let with_alive_pid = record(Some("tun0"), Some("10.0.0.1"), Some(1));
         assert!(matches!(
-            evaluate_status(Some(&with_alive_pid), false, None),
+            evaluate_status(Some(&with_alive_pid), false, None, None),
             StatusVerdict::Stale { .. }
         ));
+    }
+
+    #[test]
+    fn a_running_supervisor_decides_before_the_interface() {
+        let rec = record(Some("tun0"), Some("10.0.0.1"), Some(1234));
+        let since = "2026-12-20T10:00:00Z".parse().unwrap();
+
+        assert_eq!(
+            evaluate_status(
+                Some(&rec),
+                false,
+                None,
+                Some(SupervisorVerdict::Recovering {
+                    reason: "the server closed the tunnel connection".into(),
+                    since,
+                    attempt: 2,
+                })
+            ),
+            StatusVerdict::Recovering {
+                reason: "the server closed the tunnel connection".into(),
+                since,
+                attempt: 2,
+            }
+        );
+        assert_eq!(
+            evaluate_status(
+                Some(&rec),
+                true,
+                None,
+                Some(SupervisorVerdict::Frozen {
+                    silent: Duration::from_secs(45)
+                })
+            ),
+            StatusVerdict::Frozen {
+                silent: Duration::from_secs(45)
+            }
+        );
+        assert_eq!(
+            evaluate_status(
+                Some(&rec),
+                false,
+                None,
+                Some(SupervisorVerdict::WaitingForNetwork { since })
+            ),
+            StatusVerdict::WaitingForNetwork { since }
+        );
+    }
+
+    #[test]
+    fn a_connected_supervisor_still_needs_its_interface() {
+        let rec = record(Some("tun0"), Some("10.0.0.1"), Some(1234));
+        let connected = || {
+            Some(SupervisorVerdict::Connected {
+                last_recovery: None,
+            })
+        };
+
+        assert!(matches!(
+            evaluate_status(Some(&rec), true, None, connected()),
+            StatusVerdict::Connected { .. }
+        ));
+        assert!(matches!(
+            evaluate_status(Some(&rec), false, None, connected()),
+            StatusVerdict::Stale { .. }
+        ));
+    }
+
+    #[test]
+    fn durations_read_like_status_output() {
+        use super::human_duration;
+        use chrono::Duration as D;
+
+        assert_eq!(human_duration(D::seconds(40)), "40s");
+        assert_eq!(human_duration(D::seconds(182)), "3min 2s");
+        assert_eq!(human_duration(D::minutes(65)), "1h 5min");
+        assert_eq!(human_duration(D::days(2)), "2 days");
     }
 }

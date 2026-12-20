@@ -168,9 +168,17 @@ akon vpn status
 
 **Outputs:**
 
-- **Connected** (exit code 0): Shows IP, device, duration, PID
-- **Not connected** (exit code 1): No active connection
-- **Stale state** (exit code 2): Process died, cleanup needed
+| Verdict | Shows | Exit code |
+|---|---|---|
+| `active (connected)` | IP, device, uptime, PID and the last recovery | 0 |
+| `active (recovering)` | the reason, since when, and the attempt out of 15 | 0 |
+| `active (waiting for network)` | since when | 0 |
+| `failed (frozen)` | the supervisor wrote no heartbeat for 30 s; `akon vpn on` replaces it | 3 |
+| `inactive (stopped)` | why and when recovery gave up | 1 |
+| `inactive (dead)` | no session | 1 |
+| `inactive (stale)` | the process died; `akon vpn off` cleans up | 2 |
+
+`akon vpn on` reads the same verdict. While akon recovers, it asks the supervisor to try again now. When the supervisor is frozen, it replaces it without `--force`. When recovery gives up, akon writes `last-stop.json` next to `vpn.log` and sends one desktop notification through `notify-send` when that command is installed (libnotify on Fedora, libnotify-bin on Ubuntu and Debian).
 
 ### 4. Disconnect
 

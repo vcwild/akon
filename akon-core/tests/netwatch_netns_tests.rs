@@ -57,14 +57,18 @@ async fn the_watch_follows_the_network_and_keeps_the_pin() {
     nl.addr_add(phy_i, Ipv4Addr::new(192, 0, 2, 2), 24).unwrap();
     nl.route_add_via(ANY, 0, GATEWAY, phy_i, true).unwrap();
     nl.link_up(vpn_i).unwrap();
-    nl.addr_add(vpn_i, Ipv4Addr::new(10, 20, 30, 40), 32).unwrap();
+    nl.addr_add(vpn_i, Ipv4Addr::new(10, 20, 30, 40), 32)
+        .unwrap();
     nl.route_add_dev(ANY, 1, vpn_i, true).unwrap();
     nl.route_add_dev(Ipv4Addr::new(128, 0, 0, 0), 1, vpn_i, true)
         .unwrap();
     nl.route_add_via(SERVER, 32, GATEWAY, phy_i, true).unwrap();
 
     let mut watch = NetWatch::open(vpn.name(), Some(SERVER)).unwrap();
-    assert!(watch.is_up(), "a tun with an address and a default route is up");
+    assert!(
+        watch.is_up(),
+        "a tun with an address and a default route is up"
+    );
 
     // The kernel drops the pin, so the server's packets would enter the tun.
     nl.route_del(SERVER, 32).unwrap();
@@ -88,5 +92,8 @@ async fn the_watch_follows_the_network_and_keeps_the_pin() {
         panic!("{change:?}");
     };
     assert!(addresses.contains(&Ipv4Addr::new(192, 0, 2, 2)));
-    assert!(!addresses.contains(&Ipv4Addr::new(10, 20, 30, 40)), "not the tun");
+    assert!(
+        !addresses.contains(&Ipv4Addr::new(10, 20, 30, 40)),
+        "not the tun"
+    );
 }

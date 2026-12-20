@@ -159,6 +159,13 @@ impl Ladder {
         self.last_resume = None;
     }
 
+    /// The user asked for an attempt now: the next resume skips its gap, and
+    /// the gap before a login drops back to its minimum.
+    pub fn hurry(&mut self) {
+        self.last_resume = None;
+        self.login_gap = LOGIN_GAP;
+    }
+
     /// Failed attempts in a row.
     pub fn failures(&self) -> u32 {
         self.failures
@@ -326,5 +333,23 @@ mod tests {
         ladder.network_back();
 
         assert_eq!(ladder.next(t0 + S(1), 0.0), Step::Wait(S(34)));
+    }
+
+    #[test]
+    fn a_hurry_skips_the_resume_gap_and_shortens_the_login_gap() {
+        let t0 = Instant::now();
+        let mut ladder = Ladder::new(t0);
+        ladder.started(Rung::Resume, t0);
+        ladder.failed();
+        ladder.hurry();
+        assert_eq!(ladder.next(t0, 0.0), Step::Attempt(Rung::Resume));
+
+        ladder.refused();
+        ladder.started(Rung::Login, t0 + S(35));
+        ladder.failed();
+        assert_eq!(ladder.next(t0 + S(36), 0.0), Step::Wait(S(69)));
+        ladder.hurry();
+
+        assert_eq!(ladder.next(t0 + S(36), 0.0), Step::Wait(S(34)));
     }
 }
