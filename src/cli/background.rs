@@ -227,8 +227,19 @@ pub enum BackgroundReady {
 mod tests {
     use super::*;
 
+    // The tests share AKON_BACKGROUND_READY_FILE, a process-wide variable, and the
+    // test harness runs them on parallel threads. Each test holds this lock.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn signal_ready_writes_ok_format() {
+        let _env = env_lock();
         let tmp = std::env::temp_dir().join("akon_bg_test_ok.txt");
         let _ = std::fs::remove_file(&tmp);
         // Simulate running as background child.
@@ -245,6 +256,7 @@ mod tests {
 
     #[test]
     fn signal_ready_writes_fail_format() {
+        let _env = env_lock();
         let tmp = std::env::temp_dir().join("akon_bg_test_fail.txt");
         let _ = std::fs::remove_file(&tmp);
         std::env::set_var("AKON_BACKGROUND_READY_FILE", tmp.as_os_str());
@@ -259,6 +271,7 @@ mod tests {
 
     #[test]
     fn signal_ready_is_no_op_when_env_unset() {
+        let _env = env_lock();
         std::env::remove_var("AKON_BACKGROUND_READY_FILE");
         // Should not panic or write any file.
         signal_ready(BackgroundReady::Connected {
