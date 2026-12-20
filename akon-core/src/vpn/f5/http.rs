@@ -231,10 +231,14 @@ pub fn debug_ts() -> String {
 
 /// Print a timestamped debug line to stderr (only meaningful when
 /// [`debug_enabled`] is true; callers gate on it). Mirrors `eprintln!` args but
-/// prepends `[HH:MM:SS.mmm] `.
+/// prepends `[HH:MM:SS.mmm] `, unless the log stamps every line already.
 macro_rules! debug_log {
     ($($arg:tt)*) => {
-        eprintln!("[{}] {}", $crate::vpn::f5::http::debug_ts(), format_args!($($arg)*))
+        if $crate::logging::line_timestamps() {
+            eprintln!("{}", format_args!($($arg)*))
+        } else {
+            eprintln!("[{}] {}", $crate::vpn::f5::http::debug_ts(), format_args!($($arg)*))
+        }
     };
 }
 pub(crate) use debug_log;
