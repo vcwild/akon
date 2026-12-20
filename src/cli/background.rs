@@ -14,8 +14,9 @@
 //! (or on failure) before the parent has exited.
 //!
 //! Flow:
-//! 1. Parent generates PIN+OTP and passes it to the child via `AKON_VPN_PASSWORD`.
-//! 2. Parent spawns `akon vpn on --foreground` with stdio → log file.
+//! 1. Parent spawns `akon vpn on --foreground` with stdio → log file.
+//! 2. Child reads the PIN and TOTP secret from the keyring once and keeps them
+//!    in memory (ADR 0004).
 //! 3. Child connects; on `Connected` it writes `<ip>\t<device>` to a temp ready
 //!    file, then continues running the VPN in the background.
 //! 4. Parent polls the ready file (bounded: 60 s). On success, prints the
@@ -24,7 +25,6 @@
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use akon_core::auth::password::generate_password;
     use akon_core::config::VpnConfig;
     use akon_core::error::{AkonError, VpnError};
     use akon_core::vpn::reconnection::ReconnectionPolicy;
@@ -55,19 +55,6 @@ mod imp {
         state_path: &Path,
         _reconnection: Option<ReconnectionPolicy>,
     ) -> Result<(), AkonError> {
-        // Generate PIN+OTP now (as the current user, keyring accessible).
-        let password = match std::env::var("AKON_VPN_PASSWORD") {
-            Ok(p) if !p.trim().is_empty() => p,
-            _ => generate_password(&config.username)
-                .map_err(|e| {
-                    AkonError::Vpn(VpnError::ConnectionFailed {
-                        reason: format!("Failed to generate password: {e}"),
-                    })
-                })?
-                .expose()
-                .to_string(),
-        };
-
         // A temp file the child writes to once Connected (or on failure).
         // Format on success: "OK\t<ip>\t<device>"
         // Format on failure: "FAIL\t<error message>"
@@ -108,7 +95,6 @@ mod imp {
         let mut child_cmd = std::process::Command::new(&exe);
         child_cmd
             .args(["vpn", "on", "--foreground"])
-            .env("AKON_VPN_PASSWORD", &password)
             .env("AKON_STATE_FILE", state_path.as_os_str())
             .env("AKON_BACKGROUND_READY_FILE", ready_file.as_os_str())
             .stdin(Stdio::null())

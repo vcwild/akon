@@ -5,7 +5,7 @@
 //! in-process netlink route configuration, granted via a file capability
 //! (`setcap cap_net_admin+ep <akon>`). No `openconnect`, no `sudo`-spawned child.
 
-use akon_core::auth::password::generate_password;
+use akon_core::auth::password::LoginSecrets;
 use akon_core::config::toml_config::{get_config_path, TomlConfig};
 use akon_core::error::{AkonError, VpnError};
 use colored::Colorize;
@@ -138,7 +138,8 @@ async fn run_vpn_on_native(
     reconnection: Option<akon_core::vpn::reconnection::ReconnectionPolicy>,
 ) -> Result<(), AkonError> {
     let mut stop = StopSignal::new()?;
-    let (mut backend, mut events) = native_connect_once(config, state_path, true).await?;
+    let secrets = read_login_secrets(&config.username).await?;
+    let (mut backend, mut events) = native_connect_once(config, state_path, &secrets).await?;
 
     println!(
         "\n   {} {} to disconnect",
@@ -156,6 +157,7 @@ async fn run_vpn_on_native(
             state_path,
             &policy,
             &mut stop,
+            &secrets,
             &mut backend,
             &mut events,
         )
@@ -252,65 +254,39 @@ async fn stop_session(
     }
 }
 
-/// Choose the password for a connect attempt.
-///
-/// The `AKON_VPN_PASSWORD` env value is a **one-time** PIN+OTP handed off by the
-/// parent at startup (background mode). It is valid only for the **initial**
-/// connect — TOTP codes expire within 30–60 s, so reusing it for a reconnect
-/// minutes later would authenticate with an expired OTP and fail (the cause of
-/// the ~3-minute stale-tunnel bug). Therefore: use the env value for the initial
-/// connect only; every reconnect regenerates a fresh credential.
-async fn select_password(
-    initial: bool,
-    env_password: Option<String>,
-    fresh: impl std::future::Future<Output = Result<String, AkonError>>,
-) -> Result<String, AkonError> {
-    if initial {
-        if let Some(p) = env_password.filter(|p| !p.trim().is_empty()) {
-            return Ok(p);
-        }
-    }
-    // Reconnect, or no initial env value: always generate a fresh PIN+OTP.
-    fresh.await
-}
-
-/// How long a connect attempt waits for the keyring. A locked keyring waits for
-/// the user at its unlock prompt.
+/// How long `vpn on` waits for the keyring. A locked keyring waits for the user
+/// at its unlock prompt.
+#[cfg(target_os = "linux")]
 const KEYRING_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Read the PIN and TOTP secret from the keyring and build a fresh PIN+OTP.
-///
-/// The keyring client makes blocking D-Bus calls, so they run on a blocking
-/// thread, and the attempt gives up after [`KEYRING_DEADLINE`].
-async fn fresh_password(username: &str) -> Result<String, AkonError> {
-    use akon_core::error::KeyringError;
-
+/// Read the PIN and TOTP secret once for this supervisor (ADR 0004). The read
+/// runs on a blocking thread, and `vpn on` fails if the keyring does not
+/// answer within [`KEYRING_DEADLINE`].
+#[cfg(target_os = "linux")]
+async fn read_login_secrets(username: &str) -> Result<LoginSecrets, AkonError> {
     let username = username.to_string();
-    let read = tokio::task::spawn_blocking(move || {
-        generate_password(&username).map(|p| p.expose().to_string())
-    });
+    let read = tokio::task::spawn_blocking(move || LoginSecrets::from_keyring(&username));
     match tokio::time::timeout(KEYRING_DEADLINE, read).await {
-        Ok(Ok(password)) => password,
-        Ok(Err(join)) => {
-            error!("keyring read failed: {join}");
-            Err(KeyringError::RetrieveFailed.into())
-        }
-        Err(_) => {
-            warn!("the keyring did not answer within {KEYRING_DEADLINE:?}");
-            Err(KeyringError::ServiceUnavailable.into())
-        }
+        Ok(Ok(secrets)) => secrets,
+        Ok(Err(join)) => Err(AkonError::Vpn(VpnError::ConnectionFailed {
+            reason: format!("reading the keyring failed: {join}"),
+        })),
+        Err(_) => Err(AkonError::Vpn(VpnError::ConnectionFailed {
+            reason: format!(
+                "the keyring did not answer within {}s; unlock it, then run akon vpn on again",
+                KEYRING_DEADLINE.as_secs()
+            ),
+        })),
     }
 }
 
 /// Connect the native backend once and drive it to `Connected`, persisting state.
-///
-/// `initial` MUST be true only for the first connect of a session; reconnection
-/// attempts pass `false` so they authenticate with a freshly generated OTP.
+/// Every login uses a fresh OTP from `secrets`.
 #[cfg(target_os = "linux")]
 async fn native_connect_once(
     config: &akon_core::config::VpnConfig,
     state_path: &std::path::Path,
-    initial: bool,
+    secrets: &LoginSecrets,
 ) -> Result<
     (
         akon_core::vpn::f5::NativeF5Backend,
@@ -334,12 +310,6 @@ async fn native_connect_once(
         );
     }
 
-    // PIN+OTP password. The one-time `AKON_VPN_PASSWORD` env value is used for
-    // the INITIAL connect only; reconnects regenerate a fresh OTP (a reused OTP
-    // expires within ~60 s and would fail auth — the ~3-minute stale-tunnel bug).
-    let env_password = std::env::var("AKON_VPN_PASSWORD").ok();
-    let password = select_password(initial, env_password, fresh_password(&config.username)).await?;
-
     let mut backend = NativeF5Backend::connect_from_config(config)
         .await
         .map_err(|e| {
@@ -349,7 +319,8 @@ async fn native_connect_once(
             })
         })?;
 
-    let credentials = Credentials::new(config.username.clone(), password.clone());
+    let password = secrets.password()?;
+    let credentials = Credentials::new(config.username.clone(), password.expose());
     let mut events = backend.connect(credentials).map_err(|e| {
         AkonError::Vpn(VpnError::ConnectionFailed {
             reason: e.to_string(),
@@ -450,6 +421,7 @@ async fn native_supervise(
     state_path: &std::path::Path,
     policy: &akon_core::vpn::reconnection::ReconnectionPolicy,
     stop: &mut StopSignal,
+    secrets: &LoginSecrets,
     backend: &mut akon_core::vpn::f5::NativeF5Backend,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<akon_core::vpn::backend::LifecycleEvent>,
 ) {
@@ -556,8 +528,7 @@ async fn native_supervise(
                 _ = stop.recv() => return,
                 _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
             }
-            // initial = false: regenerate a fresh OTP for every reconnect.
-            match native_connect_once(config, state_path, false).await {
+            match native_connect_once(config, state_path, secrets).await {
                 Ok((new_backend, new_events)) => {
                     *backend = new_backend;
                     *events = new_events;
@@ -710,55 +681,14 @@ pub async fn run_vpn_on(force: bool, foreground: bool) -> Result<(), AkonError> 
 /// cleanup. The teardown is idempotent and best-effort, so it is always safe.
 pub async fn run_vpn_off() -> Result<(), AkonError> {
     let state_path = state_file_path();
-
-    if !state_path.exists() {
+    let Some(state) = read_recorded_state(&state_path)? else {
         println!(
             "{} {}",
             "[WARN]".bright_yellow(),
             "No active VPN connection found".bright_white()
         );
         return Ok(());
-    }
-
-    let state_content = fs::read_to_string(&state_path).map_err(|e| {
-        AkonError::Vpn(VpnError::ConnectionFailed {
-            reason: format!("Failed to read state file: {}", e),
-        })
-    })?;
-    let state: serde_json::Value = serde_json::from_str(&state_content).map_err(|e| {
-        AkonError::Vpn(VpnError::ConnectionFailed {
-            reason: format!("Failed to parse state file: {}", e),
-        })
-    })?;
-
-    #[cfg(target_os = "linux")]
-    {
-        run_vpn_off_native(&state, &state_path).await
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = state;
-        let _ = fs::remove_file(&state_path);
-        println!("{} VPN disconnected", "[OK]".bright_green().bold());
-        Ok(())
-    }
-}
-
-/// How long `vpn off` waits for the supervisor to stop cleanly before it
-/// sends SIGKILL.
-#[cfg(target_os = "linux")]
-const SUPERVISOR_STOP_WAIT: Duration = Duration::from_secs(15);
-
-/// Tear down the native session and restore host networking from the persisted
-/// plan (works even after a SIGKILL of the supervising process).
-#[cfg(target_os = "linux")]
-async fn run_vpn_off_native(
-    state: &serde_json::Value,
-    state_path: &std::path::Path,
-) -> Result<(), AkonError> {
-    use akon_core::vpn::f5::teardown::{teardown_host, HostTeardownPlan};
-    use nix::sys::signal::{kill, Signal};
-    use nix::unistd::Pid;
+    };
 
     println!(
         "{} {}",
@@ -767,6 +697,79 @@ async fn run_vpn_off_native(
             .bright_white()
             .bold()
     );
+    match stop_recorded_session(&state, &state_path).await {
+        Some(report) => {
+            for action in &report.actions {
+                println!("   {} {}", "[CLEAN]".bright_green(), action);
+            }
+        }
+        None => println!(
+            "{} {}",
+            "[WARN]".bright_yellow(),
+            "No teardown plan recorded; nothing host-level to reconcile".dimmed()
+        ),
+    }
+    println!(
+        "{} {}",
+        "[OK]".bright_green().bold(),
+        "VPN disconnected; host networking restored"
+            .bright_green()
+            .bold()
+    );
+    Ok(())
+}
+
+/// Stop a running session before `akon setup` changes the credentials, so no
+/// supervisor keeps the old ones in memory (ADR 0004).
+pub async fn stop_before_setup() -> Result<(), AkonError> {
+    let state_path = state_file_path();
+    let Some(state) = read_recorded_state(&state_path)? else {
+        return Ok(());
+    };
+    println!(
+        "{} Disconnecting the VPN before setup; run {} afterwards to reconnect",
+        "[..]".bright_yellow(),
+        "akon vpn on".bright_cyan()
+    );
+    stop_recorded_session(&state, &state_path).await;
+    Ok(())
+}
+
+/// The state that `vpn on` recorded, or `None` when no session is recorded.
+fn read_recorded_state(
+    state_path: &std::path::Path,
+) -> Result<Option<serde_json::Value>, AkonError> {
+    if !state_path.exists() {
+        return Ok(None);
+    }
+    let state_content = fs::read_to_string(state_path).map_err(|e| {
+        AkonError::Vpn(VpnError::ConnectionFailed {
+            reason: format!("Failed to read state file: {}", e),
+        })
+    })?;
+    serde_json::from_str(&state_content).map(Some).map_err(|e| {
+        AkonError::Vpn(VpnError::ConnectionFailed {
+            reason: format!("Failed to parse state file: {}", e),
+        })
+    })
+}
+
+/// How long `vpn off` waits for the supervisor to stop cleanly before it
+/// sends SIGKILL.
+#[cfg(target_os = "linux")]
+const SUPERVISOR_STOP_WAIT: Duration = Duration::from_secs(15);
+
+/// Stop the recorded supervisor, restore host networking from the persisted
+/// plan and forget the session. Works even after a SIGKILL of the supervisor.
+/// Returns what the teardown did, or `None` when no plan was recorded.
+#[cfg(target_os = "linux")]
+async fn stop_recorded_session(
+    state: &serde_json::Value,
+    state_path: &std::path::Path,
+) -> Option<akon_core::vpn::f5::TeardownReport> {
+    use akon_core::vpn::f5::teardown::{teardown_host, HostTeardownPlan};
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
 
     // 1) Ask the supervisor to stop. It logs the session out and undoes its
     //    host changes. If it has not exited after 15 s, it is stuck, so akon
@@ -798,17 +801,9 @@ async fn run_vpn_off_native(
         .get("teardown_plan")
         .and_then(|p| serde_json::from_value(p.clone()).ok())
         .unwrap_or_default();
-
-    if plan.is_empty() {
-        println!(
-            "{} {}",
-            "[WARN]".bright_yellow(),
-            "No teardown plan recorded; nothing host-level to reconcile".dimmed()
-        );
-    } else {
-        let report = teardown_host(&plan);
+    let report = (!plan.is_empty()).then(|| teardown_host(&plan));
+    if let Some(report) = &report {
         for action in &report.actions {
-            println!("   {} {}", "[CLEAN]".bright_green(), action);
             info!(action = %action, "native teardown");
         }
         for warning in &report.warnings {
@@ -819,15 +814,16 @@ async fn run_vpn_off_native(
     if let Err(e) = fs::remove_file(state_path) {
         warn!("failed to remove state file: {e}");
     }
+    report
+}
 
-    println!(
-        "{} {}",
-        "[OK]".bright_green().bold(),
-        "VPN disconnected; host networking restored"
-            .bright_green()
-            .bold()
-    );
-    Ok(())
+#[cfg(not(target_os = "linux"))]
+async fn stop_recorded_session(
+    _state: &serde_json::Value,
+    state_path: &std::path::Path,
+) -> Option<akon_core::vpn::f5::TeardownReport> {
+    let _ = fs::remove_file(state_path);
+    None
 }
 
 /// The session metadata read from the state file (a snapshot of the connection
@@ -1088,64 +1084,6 @@ pub fn run_vpn_status() -> Result<(), AkonError> {
 
             Ok(())
         }
-    }
-}
-
-#[cfg(test)]
-mod password_tests {
-    use super::select_password;
-    use akon_core::error::AkonError;
-    use std::cell::Cell;
-
-    #[tokio::test]
-    async fn initial_connect_uses_env_password_when_present() {
-        let regenerated = Cell::new(false);
-        let fresh = async {
-            regenerated.set(true);
-            Ok("FRESH".to_string())
-        };
-        let p = select_password(true, Some("PIN123456".into()), fresh)
-            .await
-            .unwrap();
-        assert_eq!(p, "PIN123456");
-        assert!(
-            !regenerated.get(),
-            "must not regenerate on initial when env is present"
-        );
-    }
-
-    #[tokio::test]
-    async fn initial_connect_regenerates_when_env_absent_or_empty() {
-        let p = select_password(true, None, async { Ok("FRESH".into()) })
-            .await
-            .unwrap();
-        assert_eq!(p, "FRESH");
-        let p2 = select_password(true, Some("   ".into()), async { Ok("FRESH".into()) })
-            .await
-            .unwrap();
-        assert_eq!(p2, "FRESH");
-    }
-
-    #[tokio::test]
-    async fn reconnect_always_regenerates_ignoring_env() {
-        // The crux of the fix: a reconnect must NOT reuse the stale one-time OTP.
-        let p = select_password(false, Some("STALE_OTP".into()), async {
-            Ok("FRESH".into())
-        })
-        .await
-        .unwrap();
-        assert_eq!(p, "FRESH", "reconnect must use a freshly generated OTP");
-    }
-
-    #[tokio::test]
-    async fn regeneration_error_propagates() {
-        let r = select_password(false, Some("x".into()), async {
-            Err(AkonError::Vpn(
-                akon_core::error::VpnError::AuthenticationFailed,
-            ))
-        })
-        .await;
-        assert!(r.is_err());
     }
 }
 

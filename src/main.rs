@@ -110,7 +110,10 @@ async fn main() {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Some(Commands::Setup) => cli::setup::run_setup(),
+        Some(Commands::Setup) => match cli::vpn::stop_before_setup().await {
+            Ok(()) => cli::setup::run_setup(),
+            Err(e) => Err(e),
+        },
         Some(Commands::Vpn { action }) => match action {
             VpnCommands::On { force, foreground } => cli::vpn::run_vpn_on(force, foreground).await,
             VpnCommands::Off => cli::vpn::run_vpn_off().await,
