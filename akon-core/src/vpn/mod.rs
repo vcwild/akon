@@ -2,8 +2,6 @@
 //!
 //! Native, in-process F5 BIG-IP SSL VPN backend and connection state management.
 
-pub mod state;
-
 // Network interruption detection and automatic reconnection
 pub mod health_check;
 pub mod reconnection;

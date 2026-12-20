@@ -1,10 +1,9 @@
-//! Manual end-to-end test for health check and reconnection
+//! Manual end-to-end test for the health check
 //!
 //! This example demonstrates:
 //! 1. Loading config with reconnection policy from ~/.config/akon/config.toml
 //! 2. Creating a health checker
 //! 3. Performing health checks
-//! 4. Simulating reconnection logic
 //!
 //! Prerequisites:
 //! - Configure your endpoint in ~/.config/akon/config.toml:
@@ -15,7 +14,7 @@
 
 use akon_core::config::toml_config::TomlConfig;
 use akon_core::vpn::health_check::HealthChecker;
-use akon_core::vpn::reconnection::{ReconnectionManager, ReconnectionPolicy};
+use akon_core::vpn::reconnection::ReconnectionPolicy;
 use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -46,10 +45,6 @@ async fn main() {
 
             // Create a default policy for testing
             let policy = ReconnectionPolicy {
-                max_attempts: 5,
-                base_interval_secs: 5,
-                backoff_multiplier: 2,
-                max_interval_secs: 60,
                 consecutive_failures_threshold: 3,
                 health_check_interval_secs: 10, // Faster for testing
                 health_check_endpoint: "https://example.com/".to_string(),
@@ -73,8 +68,10 @@ async fn main() {
     let policy = match config.reconnection_policy() {
         Some(p) => {
             println!("   ✅ Reconnection policy found:");
-            println!("      - Max attempts: {}", p.max_attempts);
-            println!("      - Base interval: {}s", p.base_interval_secs);
+            println!(
+                "      - Consecutive failures threshold: {}",
+                p.consecutive_failures_threshold
+            );
             println!(
                 "      - Health check interval: {}s",
                 p.health_check_interval_secs
@@ -152,27 +149,15 @@ async fn main() {
         }
     }
 
-    // Step 5: Test reconnection manager
-    println!("\n♻️  Step 5: Testing reconnection manager...");
-    let manager = ReconnectionManager::new(policy.clone());
-    println!("   ✅ ReconnectionManager created");
-
-    // Test backoff calculation
-    println!("\n   📊 Exponential backoff progression:");
-    for attempt in 1..=policy.max_attempts {
-        let backoff = manager.calculate_backoff(attempt);
-        println!("      Attempt {}: wait {:?}", attempt, backoff);
-    }
-
-    // Step 6: Test reachability check
-    println!("\n🌐 Step 6: Testing network reachability...");
+    // Step 5: Test reachability check
+    println!("\n🌐 Step 5: Testing network reachability...");
     let is_reachable = health_checker.is_reachable().await;
     if is_reachable {
         println!("   ✅ Endpoint is reachable");
         println!("      This indicates network connectivity is working");
     } else {
         println!("   ❌ Endpoint is NOT reachable");
-        println!("      This would delay reconnection attempts");
+        println!("      This indicates network connectivity is not working");
     }
 
     println!("\n✨ Test complete!");
@@ -181,12 +166,9 @@ async fn main() {
     println!("   - Health checker creation: ✅");
     println!("   - Health check execution: ✅");
     println!("   - Consecutive failure tracking: ✅");
-    println!("   - Reconnection manager: ✅");
-    println!("   - Exponential backoff: ✅");
     println!("   - Network reachability: ✅");
 
     println!("\n💡 Next steps:");
-    println!("   - Integrate ReconnectionManager into VPN connection flow");
     println!("   - Test with actual VPN disconnect/reconnect scenarios");
     println!("   - Monitor health checks in production");
 }

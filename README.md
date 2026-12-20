@@ -22,7 +22,7 @@ A CLI for managing VPN connections with automatic TOTP (Time-based One-Time Pass
   via **netlink**.
 - **Secure Credential Management**: Stores PIN and TOTP secret securely in GNOME Keyring
 - **Automatic OTP Generation**: Generates TOTP tokens automatically during connection
-- **Automatic Reconnection**: Detects network interruptions and reconnects with exponential backoff (supervised in-process)
+- **Automatic Reconnection**: When the tunnel connection drops, akon resumes the same session over a new connection. It logs in again only when the server refuses the resume
 - **Guaranteed host restore**: `akon vpn off` reconciles every networking change
   (tun, routes, rp_filter, DNS) from a persisted plan — even after a crash.
 - **Health Monitoring**: Periodic health checks detect silent VPN failures
@@ -320,7 +320,7 @@ production run only adds the live appliance.
 
 ### Automatic Reconnection
 
-akon automatically detects network interruptions and reconnects your VPN with intelligent retry logic.
+akon detects a lost tunnel connection and resumes the session, so most drops need no new login.
 
 #### Additional configuration for reconnection
 
@@ -336,14 +336,12 @@ protocol = "f5"
 # Required: HTTP/HTTPS endpoint to check connectivity
 health_check_endpoint = "https://your-internal-server.example.com/"
 
-# Optional: Customize retry behavior (defaults shown)
-max_attempts = 3              # Maximum reconnection attempts (default)
-base_interval_secs = 5        # Initial retry delay
-backoff_multiplier = 2        # Exponential backoff multiplier
-max_interval_secs = 60        # Maximum delay between attempts
-consecutive_failures_threshold = 1  # Health check failures before reconnection (default)
-health_check_interval_secs = 10     # How often to check health (default)
+# Optional: health check settings, with their defaults
+consecutive_failures_threshold = 1  # Health check failures before reconnection
+health_check_interval_secs = 10     # How often to check health
 ```
+
+Recovery timing is built in: akon resumes the session first, logs in again only when the server refuses the resume, and stops after 15 failed attempts in a row.
 
 ## Why "akon"?
 
@@ -401,12 +399,12 @@ flowchart TB
     Endpoint -->|Failure| Threshold{Consecutive<br/>Failures ≥ threshold?}
 
     Threshold -->|No| Continue
-    Threshold -->|Yes| Reconnect[🔄 Reconnection<br/>Exponential Backoff]
+    Threshold -->|Yes| Reconnect[🔄 Recovery<br/>resume, then login]
 
     Monitor -.->|NetworkManager D-Bus| NM[📶 Network Events<br/>WiFi/Ethernet Changes]
     NM -.->|suspend/resume<br/>WiFi change| Reconnect
 
-    Reconnect -->|backoff: 5s→10s→20s→40s→60s, in-process| Connector
+    Reconnect -->|resume gaps: 1s→2s→4s→8s→16s→30s| Connector
 
     style User fill:#34495e,stroke:#2c3e50,stroke-width:3px,color:#fff
     style CLI fill:#3498db,stroke:#2980b9,stroke-width:3px,color:#fff
@@ -456,7 +454,7 @@ flowchart TB
 5. **[netlink](./akon-core/src/vpn/f5/netlink.rs)** & **[TUN](./akon-core/src/vpn/f5/tun.rs)**: in-process link/address/route setup and the real TUN device
 6. **[Host teardown](./akon-core/src/vpn/f5/teardown.rs)**: persisted plan + idempotent reconciler used by `vpn off`
 7. **[Health Monitoring](./akon-core/src/vpn/health_check.rs)**: Periodic endpoint checks for silent failures
-8. **[Reconnection](./akon-core/src/vpn/reconnection.rs)**: Exponential backoff retry logic (supervised in-process)
+8. **[Recovery](./akon-core/src/vpn/recovery.rs)**: The resume and login ladder, its retry gaps and the stop after 15 failed attempts
 9. **[State Management](./akon-core/src/vpn/state.rs)**: Persistent connection state tracking
 
 ### Logging

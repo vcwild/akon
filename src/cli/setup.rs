@@ -222,10 +222,6 @@ fn collect_reconnection_config(
     if !prompt_yes_no("Configure advanced reconnection settings?", false)? {
         // Use defaults for everything else
         let policy = ReconnectionPolicy {
-            max_attempts: 5,
-            base_interval_secs: 5,
-            backoff_multiplier: 2,
-            max_interval_secs: 60,
             consecutive_failures_threshold: 2,
             health_check_interval_secs: 60,
             health_check_endpoint,
@@ -244,35 +240,7 @@ fn collect_reconnection_config(
     println!("{}", "Advanced Settings:".bright_white().bold());
     println!();
 
-    // Max attempts
-    println!("Maximum reconnection attempts before requiring manual intervention (1-20)");
-    let max_attempts_str = prompt_optional("Max Attempts", "5")?;
-    let max_attempts = max_attempts_str.parse::<u32>().unwrap_or(5);
-
-    // Base interval
-    println!();
-    println!("Base interval in seconds for exponential backoff (1-300)");
-    let base_interval_str = prompt_optional("Base Interval (seconds)", "5")?;
-    let base_interval_secs = base_interval_str.parse::<u32>().unwrap_or(5);
-
-    // Backoff multiplier
-    println!();
-    println!("Exponential backoff multiplier (1-10)");
-    println!(
-        "{}",
-        "Intervals will be: base × multiplier^(attempt-1)".dimmed()
-    );
-    let backoff_multiplier_str = prompt_optional("Backoff Multiplier", "2")?;
-    let backoff_multiplier = backoff_multiplier_str.parse::<u32>().unwrap_or(2);
-
-    // Max interval
-    println!();
-    println!("Maximum interval in seconds (cap for exponential growth)");
-    let max_interval_str = prompt_optional("Max Interval (seconds)", "60")?;
-    let max_interval_secs = max_interval_str.parse::<u32>().unwrap_or(60);
-
     // Consecutive failures
-    println!();
     println!("Number of consecutive health check failures before triggering reconnection (1-10)");
     let consecutive_failures_str = prompt_optional("Consecutive Failures Threshold", "2")?;
     let consecutive_failures_threshold = consecutive_failures_str.parse::<u32>().unwrap_or(2);
@@ -284,10 +252,6 @@ fn collect_reconnection_config(
     let health_check_interval_secs = health_check_interval_str.parse::<u64>().unwrap_or(60);
 
     let policy = ReconnectionPolicy {
-        max_attempts,
-        base_interval_secs,
-        backoff_multiplier,
-        max_interval_secs,
         consecutive_failures_threshold,
         health_check_interval_secs,
         health_check_endpoint,

@@ -3,21 +3,23 @@
 //
 // With the native backend there are NO external openconnect processes to reap:
 // the VPN runs in-process, and recovery is (a) the in-process supervisor giving
-// up after max_attempts, and (b) `akon vpn off`, which replays the persisted
-// HostTeardownPlan to restore host networking (idempotent, works even after a
-// SIGKILL), then `akon vpn on [--force]` to reconnect.
+// up after `recovery::MAX_FAILURES` failed attempts in a row, and (b)
+// `akon vpn off`, which replays the persisted HostTeardownPlan to restore host
+// networking (idempotent, works even after a SIGKILL), then
+// `akon vpn on [--force]` to reconnect.
 //
 // These remain #[ignore]d end-to-end aspirations that need a full connection
 // harness; the underlying mechanisms ARE unit/integration tested elsewhere:
 //   - teardown reconciliation: akon-core teardown unit tests +
 //     native_f5_netns_roundtrip_tests (TEARDOWN: ok) + native_f5_podman_tests.
-//   - reaching Error after exhausted attempts: reconnection_tests / health_check.
+//   - stopping after too many failed attempts: the recovery ladder unit tests
+//     in akon-core/src/vpn/recovery.rs.
 
 #[test]
 #[ignore = "Requires full native VPN integration harness"]
-fn test_manual_recovery_after_max_attempts_exceeded() {
+fn test_manual_recovery_after_recovery_gives_up() {
     // 1. Establish a native VPN connection (in-process).
-    // 2. Cause repeated health-check failures to exceed max_attempts.
+    // 2. Make every recovery attempt fail until the ladder stops.
     // 3. Verify the supervisor reports Error and stops.
     // 4. Run `akon vpn off`: the HostTeardownPlan reconciler removes the tun,
     //    server-pin route, restores rp_filter, and reverts DNS.

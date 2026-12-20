@@ -62,11 +62,7 @@ impl TomlConfig {
             })?;
 
             info!(
-                "Loaded reconnection policy: max_attempts={}, base_interval={}s, backoff_multiplier={}, max_interval={}s, consecutive_failures={}, health_check_interval={}s, endpoint={}",
-                policy.max_attempts,
-                policy.base_interval_secs,
-                policy.backoff_multiplier,
-                policy.max_interval_secs,
+                "Loaded reconnection policy: consecutive_failures={}, health_check_interval={}s, endpoint={}",
                 policy.consecutive_failures_threshold,
                 policy.health_check_interval_secs,
                 policy.health_check_endpoint

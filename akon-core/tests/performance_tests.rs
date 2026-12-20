@@ -36,15 +36,8 @@ where
 /// 3. **Memory Usage (< 5MB)**
 ///    - Start VPN connection with reconnection enabled
 ///    - Monitor memory usage over 1 hour
-///    - Measure peak memory usage of ReconnectionManager + NetworkMonitor + HealthChecker
+///    - Measure peak memory usage of the VPN supervisor + NetworkMonitor + HealthChecker
 ///    - Verify total memory usage < 5MB
-///
-/// 4. **Timer Accuracy (< 500ms drift)**
-///    - Configure reconnection with known backoff intervals (e.g., 5s, 10s, 20s)
-///    - Trigger reconnection attempts
-///    - Measure actual time between attempts
-///    - Compare to configured intervals
-///    - Verify drift < 500ms per interval
 ///
 /// Run with: cargo test --test performance_tests -- --ignored --test-threads=1 --nocapture
 
@@ -82,12 +75,12 @@ fn test_event_detection_latency() {
     // This test would:
     // 1. Connect to VPN
     // 2. Record timestamp when network event occurs
-    // 3. Measure time until ReconnectionManager receives event
+    // 3. Measure time until the VPN supervisor receives event
     // 4. Verify latency < 1 second
     //
     // Implementation approach:
     // - Use D-Bus event timestamps from NetworkManager
-    // - Compare to ReconnectionManager event handling timestamp
+    // - Compare to the VPN supervisor event handling timestamp
     // - Calculate delta
     //
     // Network events to test:
@@ -125,7 +118,7 @@ fn test_memory_usage() {
     // - Peak tracking
     //
     // Components to measure:
-    // - ReconnectionManager (state, timers, channels)
+    // - VPN supervisor (state, timers, channels)
     // - NetworkMonitor (D-Bus connection, event queue)
     // - HealthChecker (HTTP client, response buffers)
 
@@ -141,47 +134,6 @@ fn test_memory_usage() {
     println!("- No memory leaks over time");
 
     todo!("Implement with memory profiling");
-}
-
-#[test]
-#[ignore = "Requires live VPN connection"]
-fn test_timer_accuracy() {
-    // This test would:
-    // 1. Configure reconnection with known intervals (e.g., 5s, 10s, 20s)
-    // 2. Force reconnection attempts (block VPN)
-    // 3. Measure actual time between attempts
-    // 4. Compare to configured backoff intervals
-    // 5. Verify drift < 500ms
-    //
-    // Implementation:
-    // - Parse log timestamps for reconnection attempts
-    // - Calculate actual intervals
-    // - Compare to expected intervals from config
-    // - Check drift is within tolerance
-    //
-    // Backoff pattern to test:
-    // - base_interval: 5s
-    // - multiplier: 2
-    // - Expected: 5s, 10s, 20s, 40s, 60s (capped)
-
-    println!("To test timer accuracy:");
-    println!("1. Configure short intervals in ~/.config/akon/config.toml:");
-    println!("   [reconnection]");
-    println!("   base_interval_secs = 5");
-    println!("   backoff_multiplier = 2");
-    println!("   max_interval_secs = 60");
-    println!();
-    println!("2. Connect and block VPN: akon vpn on");
-    println!("3. Monitor reconnection attempts with timestamps");
-    println!("4. Measure intervals: 5s, 10s, 20s, 40s, 60s");
-    println!("5. Verify each interval is within ±500ms");
-    println!();
-    println!("Expected behavior:");
-    println!("- tokio::time::sleep provides microsecond precision");
-    println!("- Actual timing may include small overhead from reconnection logic");
-    println!("- Drift should be < 100ms under normal conditions");
-
-    todo!("Implement with timestamped logging analysis");
 }
 
 // Unit test: Health check execution time (can run without VPN)
@@ -212,44 +164,6 @@ fn test_health_check_single_execution_time() {
     );
 }
 
-// Unit test: Backoff calculation performance (can run without VPN)
-#[test]
-fn test_backoff_calculation_performance() {
-    use akon_core::vpn::reconnection::{ReconnectionManager, ReconnectionPolicy};
-
-    let policy = ReconnectionPolicy {
-        max_attempts: 10,
-        base_interval_secs: 5,
-        backoff_multiplier: 2,
-        max_interval_secs: 60,
-        consecutive_failures_threshold: 3,
-        health_check_interval_secs: 60,
-        health_check_endpoint: "https://www.google.com".to_string(),
-    };
-
-    let manager = ReconnectionManager::new(policy);
-
-    // Measure time for 1000 backoff calculations
-    // Use reasonable attempt numbers to avoid overflow (1-20 range)
-    let start = Instant::now();
-    for _ in 0..1000 {
-        for attempt in 1..=20 {
-            let _ = manager.calculate_backoff(attempt);
-        }
-    }
-    let duration = start.elapsed();
-
-    println!("1000 backoff calculations: {:?}", duration);
-    println!("Average per calculation: {:?}", duration / 1000);
-
-    // Should be extremely fast (microseconds)
-    assert!(
-        duration < Duration::from_millis(10),
-        "Backoff calculation too slow: {:?}",
-        duration
-    );
-}
-
 // Unit test: Config parsing performance (can run without VPN)
 #[test]
 fn test_config_loading_performance() {
@@ -265,10 +179,6 @@ username = "testuser"
 timeout = 30
 
 [reconnection]
-max_attempts = 5
-base_interval_secs = 5
-backoff_multiplier = 2
-max_interval_secs = 60
 consecutive_failures_threshold = 3
 health_check_interval_secs = 60
 health_check_endpoint = "https://www.google.com"
@@ -366,43 +276,11 @@ health_check_endpoint = "https://www.google.com"
 ///
 /// Expected: Peak < 5MB (5120 KB)
 ///
-/// ### 4. Timer Accuracy Test
-///
-/// ```bash
-/// # Configure short intervals
-/// cat >> ~/.config/akon/config.toml << EOF
-/// [reconnection]
-/// base_interval_secs = 5
-/// backoff_multiplier = 2
-/// max_attempts = 5
-/// health_check_endpoint = "https://www.google.com"
-/// EOF
-///
-/// # Start VPN and force reconnection
-/// RUST_LOG=debug akon vpn on 2>&1 | tee timer_test.log &
-///
-/// # Block VPN after 30 seconds to trigger reconnections
-/// sleep 30
-/// sudo iptables -A OUTPUT -p tcp --dport 443 -j DROP
-///
-/// # Wait for multiple attempts
-/// sleep 120
-///
-/// # Restore connectivity
-/// sudo iptables -D OUTPUT -p tcp --dport 443 -j DROP
-///
-/// # Analyze timing from logs
-/// grep "Reconnection attempt" timer_test.log
-/// ```
-///
-/// Expected: Intervals within ±500ms of configured values (5s, 10s, 20s, 40s, 60s)
-///
 /// ## Acceptance Criteria
 ///
 /// - [ ] CPU overhead < 0.1% during idle
 /// - [ ] Event detection latency < 1s
 /// - [ ] Peak memory usage < 5MB
-/// - [ ] Timer drift < 500ms per interval
 ///
 /// ## Troubleshooting
 ///
