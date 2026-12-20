@@ -11,10 +11,11 @@
 //! Every connection step has a deadline: the name lookup, the TCP connect and
 //! the TLS handshake. The F5 backend bounds each HTTP request and the PPP loop.
 
-use crate::vpn::transport::{Transport, TransportFactory};
+use crate::vpn::transport::{SendState, SendWatch, Transport, TransportFactory};
 use async_trait::async_trait;
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -129,7 +130,6 @@ const KEEPALIVE_INTERVAL_SECS: libc::c_int = 5;
 /// Make the kernel end the connection about 45 s after the peer stops answering,
 /// whether data is waiting to be acknowledged or the connection is idle.
 fn bound_dead_peer(tcp: &TcpStream) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
     let fd = tcp.as_raw_fd();
     set_socket_option(
         fd,
@@ -282,12 +282,47 @@ impl Transport for TlsTransport {
     ) {
         crate::vpn::transport::split_io(self.stream)
     }
+
+    fn send_watch(&self) -> Option<Box<dyn SendWatch>> {
+        let (tcp, _) = self.stream.get_ref();
+        let fd = tcp.as_fd().try_clone_to_owned().ok()?;
+        Some(Box::new(TcpSendWatch(fd)))
+    }
+}
+
+/// Reads `TCP_INFO` from its own copy of the socket descriptor, so the socket
+/// stays open while the watch exists.
+struct TcpSendWatch(OwnedFd);
+
+impl SendWatch for TcpSendWatch {
+    fn read(&self) -> io::Result<SendState> {
+        // SAFETY: `tcp_info` is plain data, so all zeroes is a valid value.
+        let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+        // SAFETY: the descriptor is open, and `info` and `len` describe a
+        // `tcp_info`. The kernel writes at most `len` bytes.
+        let rc = unsafe {
+            libc::getsockopt(
+                self.0.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&mut info as *mut libc::tcp_info).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(SendState {
+            unacked: info.tcpi_unacked,
+            since_last_ack: Duration::from_millis(info.tcpi_last_ack_recv.into()),
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
 
     #[test]
     fn the_server_address_prefers_ipv4() {
@@ -357,5 +392,32 @@ mod tests {
         assert_eq!(tcp_opt(libc::TCP_KEEPIDLE), 35);
         assert_eq!(tcp_opt(libc::TCP_KEEPINTVL), 5);
         assert_eq!(socket_option(&tcp, libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
+    }
+
+    #[tokio::test]
+    async fn the_send_watch_sees_data_acknowledged() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut tcp = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let watch = TcpSendWatch(tcp.as_fd().try_clone_to_owned().unwrap());
+
+        tcp.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        peer.read_exact(&mut buf).await.unwrap();
+
+        let state = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = watch.read().unwrap();
+                if state.unacked == 0 {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("loopback acknowledges the data");
+        assert!(state.since_last_ack < Duration::from_secs(1), "{state:?}");
     }
 }

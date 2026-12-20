@@ -320,7 +320,7 @@ production run only adds the live appliance.
 
 ### Automatic Reconnection
 
-akon detects a lost tunnel connection and resumes the session, so most drops need no new login.
+akon notices a dead tunnel connection and resumes the session, so most drops need no new login. It treats the connection as dead when the server closes it, when sent data waits 3 s for an acknowledgement, or when nothing arrives for twice the server's poll interval plus 5 s, which is 65 s for a 30 s poll. It sends no extra traffic to the server to find out.
 
 #### Additional configuration for reconnection
 
@@ -400,6 +400,7 @@ flowchart TB
 
     Threshold -->|No| Continue
     Threshold -->|Yes| Reconnect[🔄 Recovery<br/>resume, then login]
+    Parser -.->|unacknowledged 3s<br/>silent 65s| Reconnect
 
     Monitor -.->|NetworkManager D-Bus| NM[📶 Network Events<br/>WiFi/Ethernet Changes]
     NM -.->|suspend/resume<br/>WiFi change| Reconnect
@@ -455,7 +456,7 @@ flowchart TB
 6. **[Host teardown](./akon-core/src/vpn/f5/teardown.rs)**: persisted plan + idempotent reconciler used by `vpn off`
 7. **[Health Monitoring](./akon-core/src/vpn/health_check.rs)**: Periodic endpoint checks for silent failures
 8. **[Recovery](./akon-core/src/vpn/recovery.rs)**: The resume and login ladder, its retry gaps and the stop after 15 failed attempts
-9. **[State Management](./akon-core/src/vpn/state.rs)**: Persistent connection state tracking
+9. **[Liveness](./akon-core/src/vpn/f5/liveness.rs)**: The timers that catch a connection that stopped carrying traffic, from unacknowledged data and server silence
 
 ### Logging
 

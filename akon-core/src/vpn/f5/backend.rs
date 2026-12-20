@@ -14,13 +14,15 @@
 //! exercised offline against the fake F5 server actor.
 
 use crate::vpn::backend::{
-    BackendError, ConnectionHandle, Credentials, FailureKind, LifecycleEvent, VpnBackend,
+    BackendError, ConnectionHandle, Credentials, FailureKind, LifecycleEvent, TunnelFault,
+    VpnBackend,
 };
 use crate::vpn::f5::auth::{F5AuthForm, F5CookieJar};
 use crate::vpn::f5::config::{parse_options, parse_profile, F5Options};
 use crate::vpn::f5::dns::{DnsApplier, NoopDns};
 use crate::vpn::f5::framing::{f5_encap, F5Deframer};
 use crate::vpn::f5::http::{send_request, HttpRequest, HttpResponse};
+use crate::vpn::f5::liveness::{Liveness, Suspicion};
 use crate::vpn::f5::ppp::{lcp_terminate_request, PppNegotiator, PppPhase};
 use crate::vpn::f5::F5Error;
 use crate::vpn::transport::{
@@ -782,10 +784,13 @@ struct Link {
     reader: Box<dyn TransportReader>,
     outbox: mpsc::Sender<Vec<u8>>,
     sender: SenderTask,
+    /// Reads the socket's TCP state. The pump takes it.
+    watch: Option<Box<dyn crate::vpn::transport::SendWatch>>,
 }
 
 impl Link {
     fn new(transport: Box<dyn Transport>) -> Self {
+        let watch = transport.send_watch();
         let (reader, mut writer) = transport.split();
         let (outbox, mut queue) = mpsc::channel::<Vec<u8>>(OUTBOX_FRAMES);
         let handle = tokio::spawn(async move {
@@ -804,6 +809,7 @@ impl Link {
             reader,
             outbox,
             sender,
+            watch,
         }
     }
 
@@ -823,6 +829,7 @@ impl Link {
             reader,
             outbox,
             mut sender,
+            ..
         } = self;
         if let Some(frame) = last {
             let _ = outbox.try_send(frame);
@@ -952,6 +959,7 @@ async fn run_data_plane(
         config: session.tun_config.clone(),
         ip: session.parsed_ip,
         device: session.device.clone(),
+        reported: false,
     };
     let reason = pump
         .run(link, session.magic, std::mem::take(&mut session.deframer))
@@ -1131,21 +1139,10 @@ fn same_host_config(running: &TunConfig, resumed: &TunConfig) -> bool {
     running.ipv4 == resumed.ipv4 && running.dns == resumed.dns && running.routes == resumed.routes
 }
 
-/// Time since boot, suspended time included.
-fn boottime() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid timespec for the call to fill in.
-    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
-
 /// What happened on the tunnel connection.
 enum LinkEvent {
     Received(usize),
-    Lost(&'static str),
+    Lost(TunnelFault),
 }
 
 /// Wait for data or a failure on `link`. Waits forever while no link exists.
@@ -1155,11 +1152,11 @@ async fn next_link_event(link: &mut Option<Link>, buf: &mut [u8]) -> LinkEvent {
     };
     tokio::select! {
         read = link.reader.recv(buf) => match read {
-            Ok(0) => LinkEvent::Lost("server closed the connection"),
+            Ok(0) => LinkEvent::Lost(TunnelFault::Closed),
             Ok(n) => LinkEvent::Received(n),
-            Err(_) => LinkEvent::Lost("receive failed"),
+            Err(_) => LinkEvent::Lost(TunnelFault::ReceiveFailed),
         },
-        _ = link.sender.finished() => LinkEvent::Lost("send failed"),
+        _ = link.sender.finished() => LinkEvent::Lost(TunnelFault::SendFailed),
     }
 }
 
@@ -1180,6 +1177,10 @@ async fn finish(attempt: &mut Option<Attempt>) -> Result<Resumed, ResumeError> {
 /// When the connection is lost, the TUN device and the host configuration stay
 /// in place and packets are dropped until a resume takes over. At most one
 /// resume attempt is in flight; requests that arrive meanwhile share its result.
+///
+/// The [`Liveness`] timers flag a connection that stopped carrying traffic
+/// while TCP still holds it open. That connection stays in use until a resume
+/// replaces it, since the path may come back first.
 struct Pump<'a> {
     tun: &'a mut dyn TunDevice,
     channels: &'a mut SessionChannels,
@@ -1188,6 +1189,9 @@ struct Pump<'a> {
     config: TunConfig,
     ip: IpAddr,
     device: String,
+    /// Whether the supervisor has heard of a fault since the connection took
+    /// over. It recovers until a resume succeeds, so one report is enough.
+    reported: bool,
 }
 
 impl Pump<'_> {
@@ -1207,7 +1211,7 @@ impl Pump<'_> {
         let (mut out_pkts, mut in_pkts) = (0u64, 0u64);
         let mut attempt: Option<Attempt> = None;
         let mut waiting: Vec<ResumeReply> = Vec::new();
-        let mut last_rx = boottime();
+        let mut liveness = Liveness::new(link.as_mut().and_then(|current| current.watch.take()));
 
         loop {
             tokio::select! {
@@ -1225,17 +1229,19 @@ impl Pump<'_> {
                         }
                         let frame = f5_encap(&wrap_ip_in_ppp(&tun_buf[..n]));
                         if let Some(current) = link.as_ref() {
-                            if !current.queue(frame) {
-                                self.lose(link, "send failed");
+                            if current.queue(frame) {
+                                liveness.sent();
+                            } else {
+                                self.lose(link, &mut liveness, TunnelFault::SendFailed);
                             }
                         }
                     }
                 },
 
                 event = next_link_event(link, &mut net_buf) => match event {
-                    LinkEvent::Lost(why) => self.lose(link, why),
+                    LinkEvent::Lost(fault) => self.lose(link, &mut liveness, fault),
                     LinkEvent::Received(n) => {
-                        last_rx = boottime();
+                        liveness.received(n);
                         let Ok(frames) = deframer.push(&net_buf[..n]) else {
                             continue;
                         };
@@ -1252,14 +1258,38 @@ impl Pump<'_> {
                                 if debug {
                                     debug_log!("[f5-data] keepalive: replied to server Echo-Request");
                                 }
-                                let sent = link.as_ref().map(|current| current.queue(reply));
-                                if sent == Some(false) {
-                                    self.lose(link, "send failed");
+                                liveness.polled();
+                                match link.as_ref().map(|current| current.queue(reply)) {
+                                    Some(true) => liveness.sent(),
+                                    Some(false) => {
+                                        self.lose(link, &mut liveness, TunnelFault::SendFailed)
+                                    }
+                                    None => {}
                                 }
                             }
                         }
                     }
                 },
+
+                suspicion = liveness.suspect(), if link.is_some() => {
+                    let fault = match suspicion {
+                        Suspicion::Unacknowledged(waited) => {
+                            debug_log!(
+                                "[f5-data] path suspect: sent data waited {:.1} s for an acknowledgement",
+                                waited.as_secs_f64()
+                            );
+                            TunnelFault::Unacknowledged
+                        }
+                        Suspicion::Silent(quiet) => {
+                            debug_log!(
+                                "[f5-data] path suspect: nothing arrived for {:.0} s",
+                                quiet.as_secs_f64()
+                            );
+                            TunnelFault::Silent
+                        }
+                    };
+                    self.report(fault);
+                }
 
                 Some(reply) = self.channels.resumes.recv() => {
                     match (&attempt, &self.ticket) {
@@ -1279,10 +1309,12 @@ impl Pump<'_> {
                         Ok(resumed) if same_host_config(&self.config, &resumed.up.tun_config) => {
                             // Takeover: drop the old connection with no logout and no
                             // LCP Terminate-Request, since either would end the session.
-                            *link = Some(Link::new(resumed.transport));
+                            let mut taken = Link::new(resumed.transport);
+                            liveness.restart(taken.watch.take());
+                            *link = Some(taken);
                             magic = resumed.up.magic;
                             deframer = resumed.up.deframer;
-                            last_rx = boottime();
+                            self.reported = false;
                             debug_log!("[f5-data] resumed the session on a new connection");
                             let _ = self.channels.events.send(LifecycleEvent::Connected {
                                 ip: self.ip,
@@ -1293,7 +1325,7 @@ impl Pump<'_> {
                         Ok(_) => Err(ResumeError::Mismatch),
                         Err(ResumeError::Refused { status, .. }) => Err(ResumeError::Refused {
                             status,
-                            idle: boottime().saturating_sub(last_rx),
+                            idle: liveness.idle(),
                         }),
                         Err(e) => Err(e),
                     };
@@ -1306,11 +1338,23 @@ impl Pump<'_> {
     }
 
     /// Forget a connection that can no longer carry the tunnel, and tell the
-    /// supervisor once.
-    fn lose(&mut self, link: &mut Option<Link>, why: &str) {
+    /// supervisor.
+    fn lose(&mut self, link: &mut Option<Link>, liveness: &mut Liveness, fault: TunnelFault) {
         if link.take().is_some() {
-            crate::vpn::f5::http::debug_log!("[f5-data] tunnel connection lost: {why}");
-            let _ = self.channels.events.send(LifecycleEvent::HealthDegraded);
+            liveness.detach();
+            crate::vpn::f5::http::debug_log!("[f5-data] tunnel connection lost: {fault}");
+            self.report(fault);
+        }
+    }
+
+    /// Tell the supervisor about `fault`, unless it already recovers.
+    fn report(&mut self, fault: TunnelFault) {
+        if !self.reported {
+            self.reported = true;
+            let _ = self
+                .channels
+                .events
+                .send(LifecycleEvent::HealthDegraded { fault });
         }
     }
 }
@@ -1675,7 +1719,7 @@ mod tests {
             .unwrap();
 
         session
-            .next(|e| matches!(e, LifecycleEvent::HealthDegraded))
+            .next(|e| matches!(e, LifecycleEvent::HealthDegraded { .. }))
             .await;
         session.backend.resume().await.unwrap();
 
@@ -1757,6 +1801,18 @@ mod tests {
         magic: u32,
     ) -> crate::vpn::backend::DisconnectReason {
         let (events, _events) = mpsc::unbounded_channel();
+        pump_reporting(link, tun, shutdown, magic, events).await
+    }
+
+    /// Run the pump on `link` alone and send its events to `events`.
+    #[cfg(feature = "test-actors")]
+    async fn pump_reporting(
+        link: Link,
+        tun: &mut dyn TunDevice,
+        shutdown: &Arc<Notify>,
+        magic: u32,
+        events: UnboundedSender<LifecycleEvent>,
+    ) -> crate::vpn::backend::DisconnectReason {
         let (_requests, resumes) = mpsc::channel(1);
         let mut channels = SessionChannels {
             events,
@@ -1771,6 +1827,7 @@ mod tests {
             config: TunConfig::default(),
             ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             device: "tun0".to_string(),
+            reported: false,
         };
         pump.run(&mut Some(link), magic, F5Deframer::new()).await
     }
@@ -2192,5 +2249,188 @@ mod tests {
         assert_eq!(delivered, vec![ip_packet]);
 
         pump.abort();
+    }
+
+    /// A memory transport whose send state the test sets.
+    #[cfg(feature = "test-actors")]
+    struct Watched {
+        inner: crate::vpn::testkit::transport::MemoryTransport,
+        state: Arc<Mutex<crate::vpn::transport::SendState>>,
+    }
+
+    #[cfg(feature = "test-actors")]
+    struct ScriptedWatch(Arc<Mutex<crate::vpn::transport::SendState>>);
+
+    #[cfg(feature = "test-actors")]
+    impl crate::vpn::transport::SendWatch for ScriptedWatch {
+        fn read(&self) -> std::io::Result<crate::vpn::transport::SendState> {
+            Ok(*self.0.lock().unwrap())
+        }
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[async_trait::async_trait]
+    impl Transport for Watched {
+        async fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
+            self.inner.send(data).await
+        }
+        async fn recv(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.recv(buf).await
+        }
+        fn split(
+            self: Box<Self>,
+        ) -> (
+            Box<dyn TransportReader>,
+            Box<dyn crate::vpn::transport::TransportWriter>,
+        ) {
+            Box::new(self.inner).split()
+        }
+        fn send_watch(&self) -> Option<Box<dyn crate::vpn::transport::SendWatch>> {
+            Some(Box::new(ScriptedWatch(Arc::clone(&self.state))))
+        }
+    }
+
+    #[cfg(feature = "test-actors")]
+    fn ip_packet() -> Vec<u8> {
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        packet[3] = 20;
+        packet
+    }
+
+    /// Wait for the pump's next fault report.
+    #[cfg(feature = "test-actors")]
+    async fn next_fault(events: &mut UnboundedReceiver<LifecycleEvent>) -> TunnelFault {
+        let report = async {
+            loop {
+                match events.recv().await.expect("the pump is running") {
+                    LifecycleEvent::HealthDegraded { fault } => return fault,
+                    _ => continue,
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(300), report)
+            .await
+            .expect("the pump reports a fault")
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test(start_paused = true)]
+    async fn unacknowledged_data_is_reported_once_and_the_connection_kept() {
+        use crate::vpn::testkit::fake_tun::FakeTun;
+        use crate::vpn::testkit::transport::MemoryTransport;
+        use crate::vpn::transport::SendState;
+
+        let (client, mut server) = MemoryTransport::pair();
+        let state = Arc::new(Mutex::new(SendState {
+            unacked: 2,
+            since_last_ack: Duration::from_secs(120),
+        }));
+        let watched = Watched {
+            inner: client,
+            state: Arc::clone(&state),
+        };
+        let (mut tun, tun_handle) = FakeTun::new();
+        let shutdown = Arc::new(Notify::new());
+        let (events, mut reports) = mpsc::unbounded_channel();
+        let pump = tokio::spawn(async move {
+            let link = Link::new(Box::new(watched));
+            pump_reporting(link, &mut tun, &shutdown, 1, events).await
+        });
+        let start = tokio::time::Instant::now();
+
+        tun_handle.inject_from_os(ip_packet());
+        let fault = next_fault(&mut reports).await;
+
+        assert_eq!(fault, TunnelFault::Unacknowledged);
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_secs(3) && waited < Duration::from_secs(4),
+            "{waited:?}"
+        );
+
+        server
+            .send(&f5_encap(&wrap_ip_in_ppp(&ip_packet())))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            tun_handle.packets_to_os(),
+            vec![ip_packet()],
+            "the suspect connection still delivers"
+        );
+
+        tun_handle.inject_from_os(ip_packet());
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(
+            reports.try_recv().is_err(),
+            "the supervisor hears of the fault once"
+        );
+
+        pump.abort();
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_stops_polling_is_reported_silent() {
+        use crate::vpn::f5::ppp::{build_ncp_frame, lcp_echo_request};
+        use crate::vpn::testkit::transport::MemoryTransport;
+        use crate::vpn::transport::NoopTun;
+
+        let (client, mut server) = MemoryTransport::pair();
+        let mut tun = NoopTun::default();
+        let shutdown = Arc::new(Notify::new());
+        let (events, mut reports) = mpsc::unbounded_channel();
+        let pump = tokio::spawn(async move {
+            let link = Link::new(Box::new(client));
+            pump_reporting(link, &mut tun, &shutdown, 1, events).await
+        });
+        let poll = |id| f5_encap(&build_ncp_frame(&lcp_echo_request(id, 0x99887766, &[])));
+
+        server.send(&poll(1)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        server.send(&poll(2)).await.unwrap();
+        let last_poll = tokio::time::Instant::now();
+        let fault = next_fault(&mut reports).await;
+
+        assert_eq!(fault, TunnelFault::Silent);
+        let quiet = last_poll.elapsed();
+        assert!(
+            quiet >= Duration::from_secs(65) && quiet <= Duration::from_secs(75),
+            "{quiet:?}"
+        );
+
+        pump.abort();
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn a_fault_after_a_resume_is_reported_again() {
+        use crate::vpn::testkit::f5_server_actor::{ActorFactory, F5ServerScript};
+
+        let mut session = TestSession::connect(F5ServerScript::default()).await;
+        let take_over = |actor| async move {
+            let mut rival = ActorFactory::new(actor).connect().await.unwrap();
+            rival
+                .send(b"GET /myvpn?sess=x HTTP/1.1\r\nHost: vpn.example.com\r\n\r\n")
+                .await
+                .unwrap();
+            rival
+        };
+
+        let _first = take_over(Arc::clone(&session.actor)).await;
+        let lost = session
+            .next(|e| matches!(e, LifecycleEvent::HealthDegraded { .. }))
+            .await;
+        session.backend.resume().await.unwrap();
+        let _second = take_over(Arc::clone(&session.actor)).await;
+        let lost_again = session
+            .next(|e| matches!(e, LifecycleEvent::HealthDegraded { .. }))
+            .await;
+
+        let closed = LifecycleEvent::HealthDegraded {
+            fault: TunnelFault::Closed,
+        };
+        assert_eq!((lost, lost_again), (closed.clone(), closed));
     }
 }

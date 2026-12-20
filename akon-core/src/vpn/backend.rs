@@ -62,6 +62,28 @@ pub enum TermSignal {
     Forced,
 }
 
+/// What showed that the tunnel connection stopped carrying traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TunnelFault {
+    /// The server closed the connection.
+    #[error("the server closed the tunnel connection")]
+    Closed,
+    /// A send on the connection failed.
+    #[error("a send on the tunnel connection failed")]
+    SendFailed,
+    /// A receive on the connection failed.
+    #[error("a receive on the tunnel connection failed")]
+    ReceiveFailed,
+    /// Sent data waited too long for an acknowledgement. The connection
+    /// stays open, since the path may come back.
+    #[error("the server stopped acknowledging sent data")]
+    Unacknowledged,
+    /// Nothing arrived for more than twice the server's poll interval. The
+    /// connection stays open, since the path may come back.
+    #[error("the server stopped sending data")]
+    Silent,
+}
+
 /// Why a connection ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisconnectReason {
@@ -109,8 +131,8 @@ pub enum LifecycleEvent {
     LinkUp { ip: IpAddr, device: String },
     /// The connection is fully usable.
     Connected { ip: IpAddr, device: String },
-    /// The link is believed unhealthy/down (from health checks).
-    HealthDegraded,
+    /// The tunnel connection stopped carrying traffic, or looks like it did.
+    HealthDegraded { fault: TunnelFault },
     /// A reconnection attempt is underway.
     Reconnecting { attempt: u32 },
     /// The connection ended normally.
@@ -136,7 +158,7 @@ impl LifecycleEvent {
             LifecycleEvent::SessionEstablished => "SessionEstablished",
             LifecycleEvent::LinkUp { .. } => "LinkUp",
             LifecycleEvent::Connected { .. } => "Connected",
-            LifecycleEvent::HealthDegraded => "HealthDegraded",
+            LifecycleEvent::HealthDegraded { .. } => "HealthDegraded",
             LifecycleEvent::Reconnecting { .. } => "Reconnecting",
             LifecycleEvent::Disconnected { .. } => "Disconnected",
             LifecycleEvent::Failed { .. } => "Failed",

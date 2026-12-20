@@ -17,7 +17,7 @@ use std::net::IpAddr;
 
 use akon_core::vpn::backend::{
     BackendError, ConnectionHandle, Credentials, DisconnectReason, FailureKind, LifecycleEvent,
-    VpnBackend,
+    TunnelFault, VpnBackend,
 };
 use akon_core::vpn::testkit::{
     NetworkActor, ScenarioBuilder, SimulatedBackend, TestHarness, VpnServerActor,
@@ -119,7 +119,9 @@ async fn test_network_interruption_triggers_reconnect() {
             ip: ip(),
             device: "tun0".into(),
         },
-        LifecycleEvent::HealthDegraded,
+        LifecycleEvent::HealthDegraded {
+            fault: TunnelFault::Silent,
+        },
         LifecycleEvent::Reconnecting { attempt: 1 },
         LifecycleEvent::Connected {
             ip: ip(),
@@ -144,7 +146,9 @@ async fn test_steady_healthy_never_reconnects() {
     let timeline = harness.run(scenario).await;
 
     // Then: no degradation or reconnection ever occurs.
-    timeline.assert_never(&LifecycleEvent::HealthDegraded);
+    timeline.assert_never(&LifecycleEvent::HealthDegraded {
+        fault: TunnelFault::Silent,
+    });
     timeline.assert_never(&LifecycleEvent::Reconnecting { attempt: 1 });
 }
 
@@ -177,7 +181,9 @@ async fn test_scenario_builder_records_ordered_timeline() {
             ip: ip(),
             device: "tun9".into(),
         },
-        LifecycleEvent::HealthDegraded,
+        LifecycleEvent::HealthDegraded {
+            fault: TunnelFault::Silent,
+        },
         LifecycleEvent::Reconnecting { attempt: 1 },
     ]);
 }

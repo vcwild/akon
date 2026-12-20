@@ -8,7 +8,7 @@
 //! (successful connect, authentication failure, connect-then-drop) so most
 //! tests don't need to hand-write a script.
 
-use crate::vpn::backend::{DisconnectReason, FailureKind, LifecycleEvent};
+use crate::vpn::backend::{DisconnectReason, FailureKind, LifecycleEvent, TunnelFault};
 use std::collections::VecDeque;
 use std::net::IpAddr;
 
@@ -82,7 +82,9 @@ impl VpnServerActor {
                 ip,
                 device: device.to_string(),
             }),
-            ServerStep::Emit(LifecycleEvent::HealthDegraded),
+            ServerStep::Emit(LifecycleEvent::HealthDegraded {
+                fault: TunnelFault::Silent,
+            }),
             ServerStep::Emit(LifecycleEvent::Disconnected {
                 reason: DisconnectReason::LinkLost,
             }),

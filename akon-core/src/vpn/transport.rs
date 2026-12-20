@@ -12,6 +12,7 @@
 
 use async_trait::async_trait;
 use std::io;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// A bidirectional, ordered, reliable byte stream.
@@ -37,6 +38,27 @@ pub trait Transport: Send {
     /// Split into halves that can run in separate tasks, so a send that waits
     /// for room in the socket buffer never holds up a receive.
     fn split(self: Box<Self>) -> (Box<dyn TransportReader>, Box<dyn TransportWriter>);
+
+    /// A reader of the connection's [`SendState`], or `None` when the
+    /// connection has no kernel socket to ask.
+    fn send_watch(&self) -> Option<Box<dyn SendWatch>> {
+        None
+    }
+}
+
+/// What the kernel reports about data sent on a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendState {
+    /// Segments sent and not yet acknowledged.
+    pub unacked: u32,
+    /// Time since the last acknowledgement arrived.
+    pub since_last_ack: Duration,
+}
+
+/// Reads the [`SendState`] of one connection.
+pub trait SendWatch: Send {
+    /// Read the current state.
+    fn read(&self) -> io::Result<SendState>;
 }
 
 /// The receiving half of a split [`Transport`].

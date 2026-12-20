@@ -404,8 +404,8 @@ async fn native_connect_once(
 
 /// Supervise the session until a stop.
 ///
-/// A lost tunnel connection, an ended session or a failed health check starts
-/// recovery on the ladder: resume the session over a new connection first, and
+/// A tunnel connection that is lost or stopped carrying traffic, an ended
+/// session or a failed health check starts recovery on the ladder: resume the session over a new connection first, and
 /// log in again only when the server refuses the resume. Returns an error when
 /// recovery gives up, after an authentication rejection or after
 /// [`MAX_FAILURES`](akon_core::vpn::recovery::MAX_FAILURES) failed attempts in
@@ -454,8 +454,8 @@ async fn native_supervise(
         };
 
         let cause = match trigger {
-            SuperviseTrigger::Event(Some(LifecycleEvent::HealthDegraded)) => {
-                "the tunnel connection was lost"
+            SuperviseTrigger::Event(Some(LifecycleEvent::HealthDegraded { fault })) => {
+                fault.to_string()
             }
             SuperviseTrigger::Event(Some(LifecycleEvent::Disconnected { reason }))
                 if reason.is_user_requested() =>
@@ -464,7 +464,7 @@ async fn native_supervise(
             }
             SuperviseTrigger::Event(
                 Some(LifecycleEvent::Disconnected { .. } | LifecycleEvent::Failed { .. }) | None,
-            ) => "the session ended",
+            ) => "the session ended".to_string(),
             SuperviseTrigger::Event(Some(_)) => continue,
             SuperviseTrigger::HealthTick => {
                 let Some(checker) = &checker else {
@@ -480,7 +480,7 @@ async fn native_supervise(
                 if health_failures < threshold {
                     continue;
                 }
-                "the health check failed"
+                "the health check failed".to_string()
             }
         };
 
