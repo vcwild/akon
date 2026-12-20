@@ -23,8 +23,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 pub struct Credentials {
     /// VPN username.
     pub username: String,
-    /// Pre-computed password (e.g. `PIN + OTP`).
-    pub password: String,
+    /// Pre-computed password (e.g. `PIN + OTP`), zeroed on drop and redacted
+    /// from `Debug`.
+    pub password: secrecy::SecretString,
 }
 
 impl Credentials {
@@ -32,7 +33,7 @@ impl Credentials {
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
             username: username.into(),
-            password: password.into(),
+            password: secrecy::Secret::new(password.into()),
         }
     }
 }

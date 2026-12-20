@@ -316,6 +316,8 @@ impl VpnBackend for NativeF5Backend {
                 ),
             )
             .await;
+            // The password is needed only for the login.
+            drop(credentials);
 
             let mut session = match handshake {
                 Ok(Ok(session)) => session,
@@ -582,7 +584,10 @@ async fn authenticate(
             )));
         }
 
-        let body = form.build_submission(&credentials.username, &credentials.password);
+        let body = form.build_submission(
+            &credentials.username,
+            secrecy::ExposeSecret::expose_secret(&credentials.password),
+        );
         // POST to the form action (resolved against the current path), or the
         // same path if the form has no action.
         next_path = if form.action.is_empty() {
