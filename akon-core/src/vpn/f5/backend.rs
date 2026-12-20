@@ -25,6 +25,7 @@ use crate::vpn::f5::ppp::{lcp_terminate_request, PppNegotiator, PppPhase};
 use crate::vpn::f5::F5Error;
 use crate::vpn::transport::{NoopTun, Transport, TransportFactory, TunConfig, TunDevice};
 use data_encoding::BASE64;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -67,6 +68,9 @@ pub struct NativeF5Backend {
     tun: Option<Box<dyn TunDevice>>,
     dns: Option<Box<dyn DnsApplier>>,
     host: String,
+    /// The server address for the pin route that keeps tunnel packets off the
+    /// tunnel. IPv4 only.
+    server_ip: Option<Ipv4Addr>,
     shared: Arc<Mutex<Shared>>,
     /// Signalled by [`disconnect`] to stop the data-plane pump and trigger
     /// graceful teardown.
@@ -100,12 +104,14 @@ impl NativeF5Backend {
         dns: Box<dyn DnsApplier>,
         host: impl Into<String>,
     ) -> Self {
+        let host = host.into();
         Self {
             transport: Some(transport),
             factory: None,
             tun: Some(tun),
             dns: Some(dns),
-            host: host.into(),
+            server_ip: literal_ipv4(&host),
+            host,
             shared: Arc::new(Mutex::new(Shared::default())),
             shutdown: Arc::new(Notify::new()),
         }
@@ -120,15 +126,27 @@ impl NativeF5Backend {
         dns: Box<dyn DnsApplier>,
         host: impl Into<String>,
     ) -> Self {
+        let host = host.into();
         Self {
             transport: None,
             factory: Some(factory),
             tun: Some(tun),
             dns: Some(dns),
-            host: host.into(),
+            server_ip: literal_ipv4(&host),
+            host,
             shared: Arc::new(Mutex::new(Shared::default())),
             shutdown: Arc::new(Notify::new()),
         }
+    }
+
+    /// Pin tunnel packets for `addr` to the physical network instead of the
+    /// name given at construction.
+    fn pinned_to(mut self, addr: SocketAddr) -> Self {
+        self.server_ip = match addr.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        };
+        self
     }
 
     /// Build a production backend from a [`VpnConfig`]: connect a real TLS
@@ -140,34 +158,19 @@ impl NativeF5Backend {
     pub async fn connect_from_config(
         config: &crate::config::VpnConfig,
     ) -> Result<Self, BackendError> {
-        use crate::vpn::f5::tls_transport::TlsTransportFactory;
         use crate::vpn::f5::tun::LinuxTun;
 
-        // Split "host" or "host:port" from the configured server.
-        let (host, port) = split_host_port(&config.server, 443);
-
-        // Validate connectivity eagerly so the caller gets an immediate error on
-        // an unreachable/bad server; the handshake itself reconnects via factory.
-        {
-            use crate::vpn::f5::tls_transport::TlsTransport;
-            let _probe = TlsTransport::connect(&host, port).await.map_err(|e| {
-                BackendError::StartFailed(format!("TLS connect to {host}:{port}: {e}"))
-            })?;
-        }
-
-        let factory = TlsTransportFactory::new(host.clone(), port);
+        let (host, addr, factory) = pin_server(&config.server).await?;
 
         let tun = LinuxTun::open("")
             .map_err(|e| BackendError::StartFailed(format!("open TUN device: {e}")))?;
 
         let dns = crate::vpn::f5::dns::SystemDnsApplier::detect().await;
 
-        Ok(Self::with_factory_and_parts(
-            Box::new(factory),
-            Box::new(tun),
-            Box::new(dns),
-            host,
-        ))
+        Ok(
+            Self::with_factory_and_parts(Box::new(factory), Box::new(tun), Box::new(dns), host)
+                .pinned_to(addr),
+        )
     }
 
     /// Build a **control-plane-only** backend from a [`VpnConfig`]: connect a
@@ -183,26 +186,17 @@ impl NativeF5Backend {
     pub async fn connect_control_plane_only(
         config: &crate::config::VpnConfig,
     ) -> Result<Self, BackendError> {
-        use crate::vpn::f5::tls_transport::{TlsTransport, TlsTransportFactory};
         use crate::vpn::transport::NoopTun;
 
-        let (host, port) = split_host_port(&config.server, 443);
-
-        // Eager connectivity probe for a fast, clear error on an unreachable host.
-        {
-            let _probe = TlsTransport::connect(&host, port).await.map_err(|e| {
-                BackendError::StartFailed(format!("TLS connect to {host}:{port}: {e}"))
-            })?;
-        }
-
-        let factory = TlsTransportFactory::new(host.clone(), port);
+        let (host, addr, factory) = pin_server(&config.server).await?;
 
         Ok(Self::with_factory_and_parts(
             Box::new(factory),
             Box::new(NoopTun::default()),
             Box::new(NoopDns),
             host,
-        ))
+        )
+        .pinned_to(addr))
     }
 
     /// The DNS servers negotiated for the tunnel (dotted IPv4), available after
@@ -223,21 +217,37 @@ impl NativeF5Backend {
     }
 }
 
-/// Resolve a host (or `host:port`) to its first IPv4 address (dotted string).
-/// Returns `None` if it can't be resolved.
-fn resolve_host_ipv4(host: &str) -> Option<String> {
-    use std::net::ToSocketAddrs;
-    let (h, _) = split_host_port(host, 443);
-    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
-        return Some(ip.to_string());
-    }
-    (h.as_str(), 443u16)
-        .to_socket_addrs()
-        .ok()?
-        .find_map(|sa| match sa.ip() {
-            std::net::IpAddr::V4(v4) => Some(v4.to_string()),
-            _ => None,
-        })
+/// Resolve the configured server once and check that it answers TLS, so
+/// `vpn on` fails fast on a bad name or an unreachable server. Every later
+/// connection of the session goes to the same address, with no name lookup.
+async fn pin_server(
+    server: &str,
+) -> Result<
+    (
+        String,
+        SocketAddr,
+        crate::vpn::f5::tls_transport::TlsTransportFactory,
+    ),
+    BackendError,
+> {
+    use crate::vpn::f5::tls_transport::{resolve_server, TlsTransportFactory};
+
+    let (host, port) = split_host_port(server, 443);
+    let addr = resolve_server(&host, port)
+        .await
+        .map_err(|e| BackendError::StartFailed(format!("resolve {host}: {e}")))?;
+    let factory = TlsTransportFactory::pinned(host.clone(), addr);
+    factory
+        .connect()
+        .await
+        .map_err(|e| BackendError::StartFailed(format!("TLS connect to {host} at {addr}: {e}")))?;
+    Ok((host, addr, factory))
+}
+
+/// The server as an IPv4 address when `host` is written as one, with no name
+/// lookup.
+fn literal_ipv4(host: &str) -> Option<Ipv4Addr> {
+    split_host_port(host, 443).0.parse().ok()
 }
 
 /// Split a `host` or `host:port` string, applying `default_port` when absent.
@@ -278,6 +288,7 @@ impl VpnBackend for NativeF5Backend {
             .take()
             .ok_or_else(|| BackendError::StartFailed("dns already consumed".into()))?;
         let host = self.host.clone();
+        let server_ip = self.server_ip;
         // The actual OS interface name (kernel-assigned for the real TUN).
         let device = tun.name();
         let shared = Arc::clone(&self.shared);
@@ -294,7 +305,15 @@ impl VpnBackend for NativeF5Backend {
             // Bound only the handshake so a misbehaving peer can't hang setup.
             let handshake = tokio::time::timeout(
                 Duration::from_secs(20),
-                run_handshake(&mut conn, &host, &device, &credentials, &tx, &shared),
+                run_handshake(
+                    &mut conn,
+                    &host,
+                    server_ip,
+                    &device,
+                    &credentials,
+                    &tx,
+                    &shared,
+                ),
             )
             .await;
 
@@ -392,6 +411,9 @@ fn failure_event(e: &F5Error) -> LifecycleEvent {
     }
 }
 
+/// How long one HTTP request may take, reconnecting included.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Manages the HTTP-phase connection, reconnecting when the server closes it
 /// between requests (real F5 frontends do this routinely).
 ///
@@ -435,9 +457,19 @@ impl HttpConn {
     /// Send a request, (re)connecting as needed and dropping the connection when
     /// the server signals close.
     async fn request(&mut self, req: &HttpRequest<'_>) -> Result<HttpResponse, F5Error> {
-        self.ensure_connected().await?;
-        let transport = self.current.as_mut().expect("connected");
-        let result = send_request(transport.as_mut(), req).await;
+        let exchange = async {
+            self.ensure_connected().await?;
+            let transport = self.current.as_mut().expect("connected");
+            send_request(transport.as_mut(), req).await
+        };
+        let result = tokio::time::timeout(REQUEST_DEADLINE, exchange)
+            .await
+            .unwrap_or_else(|_| {
+                Err(F5Error::MalformedHttp(format!(
+                    "{} {} got no answer within {REQUEST_DEADLINE:?}",
+                    req.method, req.path
+                )))
+            });
 
         match result {
             Ok(resp) => {
@@ -622,6 +654,7 @@ struct Session {
 async fn run_handshake(
     conn: &mut HttpConn,
     host: &str,
+    server_ip: Option<Ipv4Addr>,
     device: &str,
     credentials: &Credentials,
     tx: &UnboundedSender<LifecycleEvent>,
@@ -688,7 +721,6 @@ async fn run_handshake(
     // Build the TUN configuration from what was negotiated.
     // Resolve the VPN server to an IP so full-tunnel mode can pin its packets to
     // the original gateway (keeping the encrypted tunnel off the tunnel).
-    let server_ip = resolve_host_ipv4(host);
 
     let tun_config = TunConfig {
         ipv4: Some(ip.clone()),
@@ -702,7 +734,7 @@ async fn run_handshake(
         domains: opts.domains.clone(),
         routes: opts.routes.clone(),
         default_gateway: opts.default_gateway,
-        server_ip,
+        server_ip: server_ip.map(|ip| ip.to_string()),
     };
 
     {
@@ -1159,6 +1191,56 @@ async fn send_all(transport: &mut dyn Transport, data: &[u8]) -> Result<(), F5Er
 mod tests {
     use super::*;
     use crate::vpn::f5::config::F5Options;
+
+    #[test]
+    fn the_pin_address_comes_from_a_literal_ip_only() {
+        assert_eq!(
+            literal_ipv4("192.0.2.10"),
+            Some(Ipv4Addr::new(192, 0, 2, 10))
+        );
+        assert_eq!(
+            literal_ipv4("192.0.2.10:8443"),
+            Some(Ipv4Addr::new(192, 0, 2, 10))
+        );
+        assert_eq!(literal_ipv4("vpn.example.com"), None);
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[test]
+    fn a_pinned_backend_pins_the_resolved_ipv4_address() {
+        let (transport, _peer) = crate::vpn::testkit::transport::MemoryTransport::pair();
+        let backend = NativeF5Backend::with_transport(Box::new(transport), "vpn.example.com");
+        assert_eq!(backend.server_ip, None);
+
+        let pinned = backend.pinned_to("192.0.2.10:443".parse().unwrap());
+        assert_eq!(pinned.server_ip, Some(Ipv4Addr::new(192, 0, 2, 10)));
+
+        let v6 = pinned.pinned_to("[2001:db8::10]:443".parse().unwrap());
+        assert_eq!(v6.server_ip, None);
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test(start_paused = true)]
+    async fn a_request_without_an_answer_fails_at_the_deadline() {
+        use crate::vpn::testkit::transport::MemoryTransport;
+
+        let (client, _server) = MemoryTransport::pair();
+        let mut conn = HttpConn::new(Some(Box::new(client)), None);
+        let req = HttpRequest {
+            method: "GET",
+            path: "/",
+            host: "vpn.example.com",
+            headers: vec![],
+            body: None,
+        };
+        let started = tokio::time::Instant::now();
+
+        let err = conn.request(&req).await.unwrap_err();
+
+        assert!(err.to_string().contains("no answer within"), "{err}");
+        assert_eq!(started.elapsed(), REQUEST_DEADLINE);
+        assert!(conn.current.is_none(), "a timed-out connection is dropped");
+    }
 
     #[test]
     fn myvpn_path_has_required_params_and_no_cookie_semantics() {
