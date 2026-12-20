@@ -190,10 +190,10 @@ async fn run_vpn_on_native(
 /// minutes later would authenticate with an expired OTP and fail (the cause of
 /// the ~3-minute stale-tunnel bug). Therefore: use the env value for the initial
 /// connect only; every reconnect regenerates a fresh credential.
-fn select_password(
+async fn select_password(
     initial: bool,
     env_password: Option<String>,
-    gen: impl FnOnce() -> Result<String, AkonError>,
+    fresh: impl std::future::Future<Output = Result<String, AkonError>>,
 ) -> Result<String, AkonError> {
     if initial {
         if let Some(p) = env_password.filter(|p| !p.trim().is_empty()) {
@@ -201,7 +201,35 @@ fn select_password(
         }
     }
     // Reconnect, or no initial env value: always generate a fresh PIN+OTP.
-    gen()
+    fresh.await
+}
+
+/// How long a connect attempt waits for the keyring. A locked keyring waits for
+/// the user at its unlock prompt.
+const KEYRING_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Read the PIN and TOTP secret from the keyring and build a fresh PIN+OTP.
+///
+/// The keyring client makes blocking D-Bus calls, so they run on a blocking
+/// thread, and the attempt gives up after [`KEYRING_DEADLINE`].
+async fn fresh_password(username: &str) -> Result<String, AkonError> {
+    use akon_core::error::KeyringError;
+
+    let username = username.to_string();
+    let read = tokio::task::spawn_blocking(move || {
+        generate_password(&username).map(|p| p.expose().to_string())
+    });
+    match tokio::time::timeout(KEYRING_DEADLINE, read).await {
+        Ok(Ok(password)) => password,
+        Ok(Err(join)) => {
+            error!("keyring read failed: {join}");
+            Err(KeyringError::RetrieveFailed.into())
+        }
+        Err(_) => {
+            warn!("the keyring did not answer within {KEYRING_DEADLINE:?}");
+            Err(KeyringError::ServiceUnavailable.into())
+        }
+    }
 }
 
 /// Connect the native backend once and drive it to `Connected`, persisting state.
@@ -240,9 +268,7 @@ async fn native_connect_once(
     // the INITIAL connect only; reconnects regenerate a fresh OTP (a reused OTP
     // expires within ~60 s and would fail auth — the ~3-minute stale-tunnel bug).
     let env_password = std::env::var("AKON_VPN_PASSWORD").ok();
-    let password = select_password(initial, env_password, || {
-        Ok(generate_password(&config.username)?.expose().to_string())
-    })?;
+    let password = select_password(initial, env_password, fresh_password(&config.username)).await?;
 
     let mut backend = NativeF5Backend::connect_from_config(config)
         .await
@@ -1009,38 +1035,56 @@ pub fn run_vpn_status() -> Result<(), AkonError> {
 mod password_tests {
     use super::select_password;
     use akon_core::error::AkonError;
+    use std::cell::Cell;
 
-    #[test]
-    fn initial_connect_uses_env_password_when_present() {
-        let p = select_password(true, Some("PIN123456".into()), || {
-            panic!("must not regenerate on initial when env is present")
-        })
-        .unwrap();
+    #[tokio::test]
+    async fn initial_connect_uses_env_password_when_present() {
+        let regenerated = Cell::new(false);
+        let fresh = async {
+            regenerated.set(true);
+            Ok("FRESH".to_string())
+        };
+        let p = select_password(true, Some("PIN123456".into()), fresh)
+            .await
+            .unwrap();
         assert_eq!(p, "PIN123456");
+        assert!(
+            !regenerated.get(),
+            "must not regenerate on initial when env is present"
+        );
     }
 
-    #[test]
-    fn initial_connect_regenerates_when_env_absent_or_empty() {
-        let p = select_password(true, None, || Ok("FRESH".into())).unwrap();
+    #[tokio::test]
+    async fn initial_connect_regenerates_when_env_absent_or_empty() {
+        let p = select_password(true, None, async { Ok("FRESH".into()) })
+            .await
+            .unwrap();
         assert_eq!(p, "FRESH");
-        let p2 = select_password(true, Some("   ".into()), || Ok("FRESH".into())).unwrap();
+        let p2 = select_password(true, Some("   ".into()), async { Ok("FRESH".into()) })
+            .await
+            .unwrap();
         assert_eq!(p2, "FRESH");
     }
 
-    #[test]
-    fn reconnect_always_regenerates_ignoring_env() {
+    #[tokio::test]
+    async fn reconnect_always_regenerates_ignoring_env() {
         // The crux of the fix: a reconnect must NOT reuse the stale one-time OTP.
-        let p = select_password(false, Some("STALE_OTP".into()), || Ok("FRESH".into())).unwrap();
+        let p = select_password(false, Some("STALE_OTP".into()), async {
+            Ok("FRESH".into())
+        })
+        .await
+        .unwrap();
         assert_eq!(p, "FRESH", "reconnect must use a freshly generated OTP");
     }
 
-    #[test]
-    fn regeneration_error_propagates() {
-        let r = select_password(false, Some("x".into()), || {
+    #[tokio::test]
+    async fn regeneration_error_propagates() {
+        let r = select_password(false, Some("x".into()), async {
             Err(AkonError::Vpn(
                 akon_core::error::VpnError::AuthenticationFailed,
             ))
-        });
+        })
+        .await;
         assert!(r.is_err());
     }
 }
