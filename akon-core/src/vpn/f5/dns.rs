@@ -12,6 +12,7 @@
 //! final process spawn touches the OS.
 
 use crate::vpn::transport::TunConfig;
+use async_trait::async_trait;
 
 /// Which host DNS mechanism to drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,12 +76,13 @@ pub fn resolv_conf_contents(config: &TunConfig) -> String {
 /// The production impl drives the detected mechanism; the test impl records what
 /// would be applied, so the orchestration is validated without modifying the
 /// host resolver.
+#[async_trait]
 pub trait DnsApplier: Send {
     /// Apply the negotiated DNS servers/domains for interface `iface`.
-    fn apply(&mut self, iface: &str, config: &TunConfig) -> std::io::Result<()>;
+    async fn apply(&mut self, iface: &str, config: &TunConfig) -> std::io::Result<()>;
 
     /// Revert any DNS changes for `iface` (best-effort).
-    fn revert(&mut self, iface: &str) -> std::io::Result<()>;
+    async fn revert(&mut self, iface: &str) -> std::io::Result<()>;
 
     /// Whether this applier actually mutates the **host** resolver (and thus
     /// must be reverted on teardown). The real `SystemDnsApplier` returns `true`;
@@ -99,11 +101,12 @@ pub trait DnsApplier: Send {
 #[derive(Default)]
 pub struct NoopDns;
 
+#[async_trait]
 impl DnsApplier for NoopDns {
-    fn apply(&mut self, _iface: &str, _config: &TunConfig) -> std::io::Result<()> {
+    async fn apply(&mut self, _iface: &str, _config: &TunConfig) -> std::io::Result<()> {
         Ok(())
     }
-    fn revert(&mut self, _iface: &str) -> std::io::Result<()> {
+    async fn revert(&mut self, _iface: &str) -> std::io::Result<()> {
         Ok(())
     }
     fn mutates_host(&self) -> bool {
@@ -120,14 +123,14 @@ pub struct SystemDnsApplier {
 #[cfg(target_os = "linux")]
 impl SystemDnsApplier {
     /// Detect the host DNS backend and build an applier for it.
-    pub fn detect() -> Self {
+    pub async fn detect() -> Self {
         use std::path::Path;
-        use std::process::Command;
 
-        let systemd_resolved_active = Command::new("systemctl")
-            .args(["is-active", "--quiet", "systemd-resolved"])
-            .status()
-            .map(|s| s.success())
+        let mut is_active = tokio::process::Command::new("systemctl");
+        is_active.args(["is-active", "--quiet", "systemd-resolved"]);
+        let systemd_resolved_active = crate::vpn::f5::child::output(is_active)
+            .await
+            .map(|out| out.status.success())
             .unwrap_or(false);
         let resolvconf_present = Path::new("/sbin/resolvconf").exists()
             || Path::new("/usr/sbin/resolvconf").exists()
@@ -145,15 +148,22 @@ impl SystemDnsApplier {
 }
 
 #[cfg(target_os = "linux")]
+#[async_trait]
 impl DnsApplier for SystemDnsApplier {
-    fn apply(&mut self, iface: &str, config: &TunConfig) -> std::io::Result<()> {
-        use std::process::Command;
+    async fn apply(&mut self, iface: &str, config: &TunConfig) -> std::io::Result<()> {
+        use crate::vpn::f5::child;
+        use tokio::process::Command;
 
         if config.dns.is_empty() {
             return Ok(());
         }
 
         let debug = std::env::var("AKON_F5_DEBUG").as_deref() == Ok("1");
+        let resolvectl = |args: &[String]| {
+            let mut cmd = Command::new("resolvectl");
+            cmd.args(args);
+            child::output(cmd)
+        };
         match self.backend {
             DnsBackend::SystemdResolved => {
                 // 1) Point the tun link's DNS at the VPN servers.
@@ -166,7 +176,7 @@ impl DnsApplier for SystemDnsApplier {
                 // user. If the rule is absent, polkit denies non-interactively
                 // (it does not hang); we return Err and the caller degrades to a
                 // WARN, keeping the tunnel up (best-effort DNS — FR-005).
-                let out = Command::new("resolvectl").args(&dns_args).output()?;
+                let out = resolvectl(&dns_args).await?;
                 if !out.status.success() {
                     let msg = String::from_utf8_lossy(&out.stderr);
                     if debug {
@@ -188,7 +198,7 @@ impl DnsApplier for SystemDnsApplier {
                 if debug {
                     eprintln!("[dns] resolvectl {}", dom_args.join(" "));
                 }
-                let dout = Command::new("resolvectl").args(&dom_args).output()?;
+                let dout = resolvectl(&dom_args).await?;
                 if debug && !dout.status.success() {
                     eprintln!(
                         "[dns] resolvectl domain WARN: {}",
@@ -199,9 +209,12 @@ impl DnsApplier for SystemDnsApplier {
                 // 3) Mark this link as eligible for the DNS default route, so
                 //    systemd-resolved actually prefers it for unmatched queries
                 //    (otherwise the Global/other-link DNS can still win).
-                let dr = Command::new("resolvectl")
-                    .args(["default-route", iface, "yes"])
-                    .output();
+                let dr = resolvectl(&[
+                    "default-route".to_string(),
+                    iface.to_string(),
+                    "yes".to_string(),
+                ])
+                .await;
                 if debug {
                     match &dr {
                         Ok(o) if o.status.success() => {
@@ -216,12 +229,12 @@ impl DnsApplier for SystemDnsApplier {
                 }
 
                 // 4) Flush caches so stale (pre-VPN) answers don't linger.
-                let _ = Command::new("resolvectl").arg("flush-caches").status();
+                let _ = resolvectl(&["flush-caches".to_string()]).await;
 
                 // 5) Self-verify: show the link's resolved view + the current
                 //    global resolution decision, so a misroute is visible.
                 if debug {
-                    if let Ok(o) = Command::new("resolvectl").args(["status", iface]).output() {
+                    if let Ok(o) = resolvectl(&["status".to_string(), iface.to_string()]).await {
                         eprintln!(
                             "[dns] resolvectl status {iface}:\n{}",
                             String::from_utf8_lossy(&o.stdout)
@@ -233,40 +246,33 @@ impl DnsApplier for SystemDnsApplier {
             }
             DnsBackend::Resolvconf => {
                 // Feed resolv.conf content to `resolvconf -a <iface>`.
-                use std::io::Write;
-                use std::process::Stdio;
-                let mut child = Command::new("resolvconf")
-                    .args(["-a", iface])
-                    .stdin(Stdio::piped())
-                    .spawn()?;
-                if let Some(stdin) = child.stdin.as_mut() {
-                    stdin.write_all(resolv_conf_contents(config).as_bytes())?;
-                }
-                child.wait()?;
+                let mut cmd = Command::new("resolvconf");
+                cmd.args(["-a", iface]);
+                child::output_with_input(cmd, resolv_conf_contents(config).as_bytes()).await?;
                 Ok(())
             }
             DnsBackend::ResolvConfFile => {
-                std::fs::write("/etc/resolv.conf", resolv_conf_contents(config))
+                tokio::fs::write("/etc/resolv.conf", resolv_conf_contents(config)).await
             }
             DnsBackend::None => Ok(()),
         }
     }
 
-    fn revert(&mut self, iface: &str) -> std::io::Result<()> {
-        use std::process::Command;
-        match self.backend {
-            DnsBackend::SystemdResolved => {
-                // resolved reverts automatically when the link goes down; best-effort.
-                let _ = Command::new("resolvectl").args(["revert", iface]).status();
-                Ok(())
-            }
-            DnsBackend::Resolvconf => {
-                let _ = Command::new("resolvconf").args(["-d", iface]).status();
-                Ok(())
-            }
+    async fn revert(&mut self, iface: &str) -> std::io::Result<()> {
+        use crate::vpn::f5::child;
+        use tokio::process::Command;
+
+        let program = match self.backend {
+            // resolved reverts automatically when the link goes down; best-effort.
+            DnsBackend::SystemdResolved => ("resolvectl", "revert"),
+            DnsBackend::Resolvconf => ("resolvconf", "-d"),
             // For a direct file rewrite we cannot reliably restore; leave as-is.
-            DnsBackend::ResolvConfFile | DnsBackend::None => Ok(()),
-        }
+            DnsBackend::ResolvConfFile | DnsBackend::None => return Ok(()),
+        };
+        let mut cmd = Command::new(program.0);
+        cmd.args([program.1, iface]);
+        let _ = child::output(cmd).await;
+        Ok(())
     }
 }
 
@@ -314,11 +320,11 @@ mod tests {
         assert!(text.contains("nameserver 10.0.0.54\n"));
     }
 
-    #[test]
-    fn noop_applier_is_ok() {
+    #[tokio::test]
+    async fn noop_applier_is_ok() {
         let mut dns = NoopDns;
         let cfg = TunConfig::default();
-        assert!(dns.apply("tun0", &cfg).is_ok());
-        assert!(dns.revert("tun0").is_ok());
+        assert!(dns.apply("tun0", &cfg).await.is_ok());
+        assert!(dns.revert("tun0").await.is_ok());
     }
 }

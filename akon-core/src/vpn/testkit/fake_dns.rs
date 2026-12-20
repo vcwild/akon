@@ -6,6 +6,7 @@
 
 use crate::vpn::f5::dns::DnsApplier;
 use crate::vpn::transport::TunConfig;
+use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 
 /// Shared record of DNS operations.
@@ -60,8 +61,9 @@ impl FakeDns {
     }
 }
 
+#[async_trait]
 impl DnsApplier for FakeDns {
-    fn apply(&mut self, iface: &str, config: &TunConfig) -> std::io::Result<()> {
+    async fn apply(&mut self, iface: &str, config: &TunConfig) -> std::io::Result<()> {
         self.inner
             .lock()
             .expect("poisoned")
@@ -70,7 +72,7 @@ impl DnsApplier for FakeDns {
         Ok(())
     }
 
-    fn revert(&mut self, iface: &str) -> std::io::Result<()> {
+    async fn revert(&mut self, iface: &str) -> std::io::Result<()> {
         self.inner
             .lock()
             .expect("poisoned")
@@ -84,15 +86,15 @@ impl DnsApplier for FakeDns {
 mod tests {
     use super::*;
 
-    #[test]
-    fn records_apply_and_revert() {
+    #[tokio::test]
+    async fn records_apply_and_revert() {
         let (mut dns, handle) = FakeDns::new();
         let cfg = TunConfig {
             dns: vec!["10.0.0.53".into()],
             ..Default::default()
         };
-        dns.apply("tun0", &cfg).unwrap();
-        dns.revert("tun0").unwrap();
+        dns.apply("tun0", &cfg).await.unwrap();
+        dns.revert("tun0").await.unwrap();
         let rec = handle.record();
         assert_eq!(rec.applied.len(), 1);
         assert_eq!(rec.reverted, vec!["tun0".to_string()]);

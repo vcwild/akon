@@ -30,6 +30,9 @@ pub mod tls_transport;
 
 // In-process netlink for rootless TUN/route configuration. Linux-only.
 #[cfg(target_os = "linux")]
+pub mod child;
+
+#[cfg(target_os = "linux")]
 pub mod netlink;
 
 // Real Linux TUN device (production data plane). Linux-only.

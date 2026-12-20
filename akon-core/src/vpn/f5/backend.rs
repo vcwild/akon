@@ -160,7 +160,7 @@ impl NativeF5Backend {
         let tun = LinuxTun::open("")
             .map_err(|e| BackendError::StartFailed(format!("open TUN device: {e}")))?;
 
-        let dns = crate::vpn::f5::dns::SystemDnsApplier::detect();
+        let dns = crate::vpn::f5::dns::SystemDnsApplier::detect().await;
 
         Ok(Self::with_factory_and_parts(
             Box::new(factory),
@@ -772,7 +772,7 @@ async fn run_data_plane(
     // succeeded — so a NoopDns / test / container run never schedules a
     // `resolvectl` call against the un-namespaced host resolver.
     if !session.tun_config.dns.is_empty() {
-        match dns.apply(&session.device, &session.tun_config) {
+        match dns.apply(&session.device, &session.tun_config).await {
             Ok(()) => {
                 if crate::vpn::f5::http::debug_enabled() {
                     crate::vpn::f5::http::debug_log!(
@@ -823,7 +823,7 @@ async fn run_data_plane(
         std::mem::take(&mut session.deframer),
     )
     .await;
-    let _ = dns.revert(&session.device);
+    let _ = dns.revert(&session.device).await;
     reason
 }
 

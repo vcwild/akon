@@ -94,7 +94,7 @@ async fn run() -> Result<akon_core::vpn::f5::dns::DnsBackend, String> {
     }
 
     // --- 2. Exercise the real distro DNS applier ---
-    let mut dns = SystemDnsApplier::detect();
+    let mut dns = SystemDnsApplier::detect().await;
     let backend_kind = dns.backend();
     eprintln!("client: detected DNS backend = {backend_kind:?}");
 
@@ -108,11 +108,12 @@ async fn run() -> Result<akon_core::vpn::f5::dns::DnsBackend, String> {
     };
 
     dns.apply(&iface, &dns_config)
+        .await
         .map_err(|e| format!("dns apply on {iface}: {e}"))?;
     eprintln!("client: DNS applied on {iface}");
 
     // Best-effort revert so we leave the container resolver as we found it.
-    let _ = dns.revert(&iface);
+    let _ = dns.revert(&iface).await;
 
     Ok(backend_kind)
 }

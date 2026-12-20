@@ -71,6 +71,7 @@ pub struct TeardownReport {
 /// device-bound routes). Every step is best-effort and idempotent.
 #[cfg(target_os = "linux")]
 pub fn teardown_host(plan: &HostTeardownPlan) -> TeardownReport {
+    use crate::vpn::f5::child::status_blocking;
     use crate::vpn::f5::netlink::{if_nametoindex, NetlinkSocket};
     use std::process::Command;
 
@@ -82,24 +83,26 @@ pub fn teardown_host(plan: &HostTeardownPlan) -> TeardownReport {
     //    rootless. resolved also auto-reverts when the link disappears; we do it
     //    explicitly for resolvconf hosts and to flush caches.
     if let Some(iface) = &plan.dns_iface {
-        // Use `.output()` (not `.status()`) so the child's stderr is captured,
-        // not echoed to our terminal: when the tun link is already gone (e.g.
-        // teardown replay after SIGKILL, or the link was removed first) resolved
-        // prints `Failed to resolve interface "tunN": No such device`. That is
-        // benign — resolved auto-reverts DNS when the link disappears — so we
-        // swallow the noise rather than surface a scary line to the user.
-        let reverted = Command::new("resolvectl")
-            .args(["revert", iface])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if reverted {
-            report.actions.push(format!("reverted DNS on {iface}"));
+        // The child output is discarded: when the tun link is already gone
+        // (teardown replay after SIGKILL, or the link was removed first)
+        // resolved prints `Failed to resolve interface "tunN": No such device`.
+        // That is benign, because resolved reverts DNS when the link disappears.
+        // Each child is killed after 5 s. When the revert times out the system
+        // bus is stuck, so the flush is skipped and the teardown moves on.
+        match status_blocking(Command::new("resolvectl").args(["revert", iface])) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => report
+                .warnings
+                .push(format!("DNS on {iface} not reverted: {e}")),
+            revert => {
+                if revert.map(|status| status.success()).unwrap_or(false) {
+                    report.actions.push(format!("reverted DNS on {iface}"));
+                }
+                // resolvconf fallback (no-op if not present).
+                let _ = status_blocking(Command::new("resolvconf").args(["-d", iface]));
+                let _ = status_blocking(Command::new("resolvectl").arg("flush-caches"));
+                report.actions.push("flushed DNS caches".to_string());
+            }
         }
-        // resolvconf fallback (no-op if not present); also output-captured.
-        let _ = Command::new("resolvconf").args(["-d", iface]).output();
-        let _ = Command::new("resolvectl").arg("flush-caches").output();
-        report.actions.push("flushed DNS caches".to_string());
     }
 
     // Open one netlink socket for the link/route operations (in-process, so it
