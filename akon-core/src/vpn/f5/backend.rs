@@ -23,7 +23,9 @@ use crate::vpn::f5::framing::{f5_encap, F5Deframer};
 use crate::vpn::f5::http::{send_request, HttpRequest, HttpResponse};
 use crate::vpn::f5::ppp::{lcp_terminate_request, PppNegotiator, PppPhase};
 use crate::vpn::f5::F5Error;
-use crate::vpn::transport::{NoopTun, Transport, TransportFactory, TunConfig, TunDevice};
+use crate::vpn::transport::{
+    NoopTun, Transport, TransportFactory, TransportReader, TunConfig, TunDevice,
+};
 use data_encoding::BASE64;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -342,7 +344,7 @@ impl VpnBackend for NativeF5Backend {
                 current: tunnel,
                 factory,
             } = conn;
-            let mut transport = match tunnel {
+            let transport = match tunnel {
                 Some(t) => t,
                 None => {
                     let _ = tx.send(LifecycleEvent::Failed {
@@ -355,8 +357,9 @@ impl VpnBackend for NativeF5Backend {
             };
 
             // --- Data plane: pump packets until disconnect or transport EOF ---
+            let mut link = Link::new(transport);
             let reason = run_data_plane(
-                transport.as_mut(),
+                &mut link,
                 tun.as_mut(),
                 dns.as_mut(),
                 &mut session,
@@ -367,7 +370,7 @@ impl VpnBackend for NativeF5Backend {
             .await;
 
             // --- Teardown: close the tunnel, log out on a stop, undo host changes ---
-            close_session(transport, factory, &host, &session.cookie_header, &reason).await;
+            close_session(link, factory, &host, &session.cookie_header, &reason).await;
             // The TUN device undoes the host changes when it is dropped. That
             // runs blocking netlink and `resolvectl` calls, so it runs on a
             // blocking thread.
@@ -770,6 +773,92 @@ async fn run_handshake(
     })
 }
 
+/// How many frames may wait for the sender. When the queue is full the pump
+/// drops the packet, as a full network card queue would, and TCP inside the
+/// tunnel sends it again.
+const OUTBOX_FRAMES: usize = 256;
+
+/// One tunnel connection, split so that a send waiting for room in the socket
+/// buffer never holds up the pump. A sender task owns the writing half.
+struct Link {
+    reader: Box<dyn TransportReader>,
+    outbox: mpsc::Sender<Vec<u8>>,
+    sender: SenderTask,
+}
+
+impl Link {
+    fn new(transport: Box<dyn Transport>) -> Self {
+        let (reader, mut writer) = transport.split();
+        let (outbox, mut queue) = mpsc::channel::<Vec<u8>>(OUTBOX_FRAMES);
+        let handle = tokio::spawn(async move {
+            while let Some(frame) = queue.recv().await {
+                if writer.send(&frame).await.is_err() {
+                    return;
+                }
+            }
+            let _ = writer.close().await;
+        });
+        let sender = SenderTask {
+            handle,
+            done: false,
+        };
+        Self {
+            reader,
+            outbox,
+            sender,
+        }
+    }
+
+    /// Queue a frame for the sender. Returns `false` once the connection can no
+    /// longer send.
+    fn queue(&self, frame: Vec<u8>) -> bool {
+        match self.outbox.try_send(frame) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Send `last` after the queued frames, then close the connection. Gives
+    /// up after `deadline`, because the connection may sit on a dead path.
+    async fn close(self, last: Option<Vec<u8>>, deadline: Duration) {
+        let Self {
+            reader,
+            outbox,
+            mut sender,
+        } = self;
+        if let Some(frame) = last {
+            let _ = outbox.try_send(frame);
+        }
+        drop(outbox);
+        let _ = tokio::time::timeout(deadline, sender.finished()).await;
+        drop(reader);
+    }
+}
+
+/// The task that writes a [`Link`]'s frames. Dropping it stops the task.
+struct SenderTask {
+    handle: tokio::task::JoinHandle<()>,
+    done: bool,
+}
+
+impl SenderTask {
+    /// Wait until the task ends: its queue closed, or a send failed. Once it
+    /// has ended, this waits forever.
+    async fn finished(&mut self) {
+        if self.done {
+            std::future::pending::<()>().await;
+        }
+        let _ = (&mut self.handle).await;
+        self.done = true;
+    }
+}
+
+impl Drop for SenderTask {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
 /// The bidirectional data-plane pump. Runs until [`disconnect`](NativeF5Backend::disconnect)
 /// signals `shutdown`, the transport closes, or the TUN device closes.
 ///
@@ -778,7 +867,7 @@ async fn run_handshake(
 /// - tunnel → OS: read from the transport, F5-decapsulate, and write each IP
 ///   packet to the TUN device (ignoring any residual PPP control frames).
 async fn run_data_plane(
-    transport: &mut dyn Transport,
+    link: &mut Link,
     tun: &mut dyn TunDevice,
     dns: &mut dyn DnsApplier,
     session: &mut Session,
@@ -857,7 +946,7 @@ async fn run_data_plane(
     // Run the pump until it exits, then always revert DNS. The exit reason tells
     // the caller whether WE requested the disconnect or the tunnel dropped.
     let reason = pump_packets(
-        transport,
+        link,
         tun,
         shutdown,
         session.magic,
@@ -884,7 +973,7 @@ const DATA_LOG_EVERY: u64 = 500;
 /// few unanswered (~149 s); answering is the only liveness signal it waits on,
 /// so akon does not proactively ping (`out_pkts` is throughput logging only).
 async fn pump_packets(
-    transport: &mut dyn Transport,
+    link: &mut Link,
     tun: &mut dyn TunDevice,
     shutdown: &Arc<Notify>,
     magic: u32,
@@ -909,6 +998,11 @@ async fn pump_packets(
         tokio::select! {
             _ = shutdown.notified() => return DisconnectReason::UserRequested,
 
+            _ = link.sender.finished() => {
+                debug_log!("[f5-data] tunnel ended: transport send failed");
+                return DisconnectReason::ServerClosed;
+            }
+
             // OS -> tunnel
             r = tun.read_packet(&mut tun_buf) => {
                 match r {
@@ -922,8 +1016,7 @@ async fn pump_packets(
                             debug_log!("[f5-data] throughput: out={out_pkts} in={in_pkts} pkts");
                         }
                         let ppp_frame = wrap_ip_in_ppp(&tun_buf[..n]);
-                        let wire = f5_encap(&ppp_frame);
-                        if transport.send(&wire).await.is_err() {
+                        if !link.queue(f5_encap(&ppp_frame)) {
                             debug_log!("[f5-data] tunnel ended: transport send failed");
                             return DisconnectReason::ServerClosed;
                         }
@@ -932,7 +1025,7 @@ async fn pump_packets(
             }
 
             // tunnel -> OS
-            r = transport.recv(&mut net_buf) => {
+            r = link.reader.recv(&mut net_buf) => {
                 match r {
                     Ok(0) | Err(_) => {
                         // The server closed the tunnel TLS connection (or it
@@ -975,7 +1068,7 @@ async fn pump_packets(
                                                 pkt.id
                                             );
                                         }
-                                        if transport.send(&wire).await.is_err() {
+                                        if !link.queue(wire) {
                                             debug_log!(
                                                 "[f5-data] tunnel ended: echo-reply send failed"
                                             );
@@ -1049,23 +1142,19 @@ const LOGOUT_DEADLINE: Duration = Duration::from_secs(3);
 /// `factory`. A tunnel that dropped on its own keeps its session, so a later
 /// connection can resume it.
 async fn close_session(
-    mut transport: Box<dyn Transport>,
+    link: Link,
     factory: Option<Box<dyn TransportFactory>>,
     host: &str,
     cookie_header: &str,
     reason: &crate::vpn::backend::DisconnectReason,
 ) {
     let stop = reason.is_user_requested();
-    let _ = tokio::time::timeout(CLOSE_DEADLINE, async {
-        if stop {
-            let term = lcp_terminate_request(0xfe);
-            let wire = f5_encap(&crate::vpn::f5::ppp::build_ncp_frame(&term));
-            let _ = transport.send(&wire).await;
-        }
-        let _ = transport.close().await;
-    })
-    .await;
-    drop(transport);
+    let terminate = stop.then(|| {
+        f5_encap(&crate::vpn::f5::ppp::build_ncp_frame(
+            &lcp_terminate_request(0xfe),
+        ))
+    });
+    link.close(terminate, CLOSE_DEADLINE).await;
 
     let Some(factory) = factory.filter(|_| stop) else {
         return;
@@ -1282,6 +1371,59 @@ mod tests {
         async fn close(&mut self) -> std::io::Result<()> {
             std::future::pending().await
         }
+
+        fn split(
+            self: Box<Self>,
+        ) -> (
+            Box<dyn TransportReader>,
+            Box<dyn crate::vpn::transport::TransportWriter>,
+        ) {
+            (Box::new(StuckTransport), Box::new(StuckTransport))
+        }
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[async_trait::async_trait]
+    impl TransportReader for StuckTransport {
+        async fn recv(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            std::future::pending().await
+        }
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[async_trait::async_trait]
+    impl crate::vpn::transport::TransportWriter for StuckTransport {
+        async fn send(&mut self, _data: &[u8]) -> std::io::Result<()> {
+            std::future::pending().await
+        }
+        async fn close(&mut self) -> std::io::Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test(start_paused = true)]
+    async fn a_send_stuck_on_a_dead_path_does_not_hold_up_a_stop() {
+        use crate::vpn::backend::DisconnectReason;
+        use crate::vpn::testkit::fake_tun::FakeTun;
+
+        let (mut tun, tun_handle) = FakeTun::new();
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        tun_handle.inject_from_os(packet);
+        let shutdown = std::sync::Arc::new(Notify::new());
+        let stop = std::sync::Arc::clone(&shutdown);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.notify_one();
+        });
+        let mut link = Link::new(Box::new(StuckTransport));
+        let started = tokio::time::Instant::now();
+
+        let reason = pump_packets(&mut link, &mut tun, &shutdown, 1, F5Deframer::new()).await;
+
+        assert!(matches!(reason, DisconnectReason::UserRequested));
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
     }
 
     #[cfg(feature = "test-actors")]
@@ -1314,7 +1456,7 @@ mod tests {
         });
 
         close_session(
-            Box::new(tunnel),
+            Link::new(Box::new(tunnel)),
             Some(Box::new(factory)),
             "vpn.example.com",
             "MRHSession=abc",
@@ -1354,7 +1496,7 @@ mod tests {
         let (factory, mut fresh) = PeerFactory::new();
 
         close_session(
-            Box::new(tunnel),
+            Link::new(Box::new(tunnel)),
             Some(Box::new(factory)),
             "vpn.example.com",
             "MRHSession=abc",
@@ -1380,7 +1522,7 @@ mod tests {
         let started = tokio::time::Instant::now();
 
         close_session(
-            Box::new(StuckTransport),
+            Link::new(Box::new(StuckTransport)),
             Some(Box::new(factory)),
             "vpn.example.com",
             "MRHSession=abc",
@@ -1530,13 +1672,14 @@ mod tests {
         use crate::vpn::testkit::transport::MemoryTransport;
         use crate::vpn::transport::{NoopTun, Transport};
 
-        let (mut client, mut server) = MemoryTransport::pair();
+        let (client, mut server) = MemoryTransport::pair();
         let mut tun = NoopTun::default();
         let shutdown = std::sync::Arc::new(Notify::new());
         let magic = 0x0a0b0c0du32;
 
         let pump = tokio::spawn(async move {
-            pump_packets(&mut client, &mut tun, &shutdown, magic, F5Deframer::new()).await
+            let mut link = Link::new(Box::new(client));
+            pump_packets(&mut link, &mut tun, &shutdown, magic, F5Deframer::new()).await
         });
 
         // Server sends an Echo-Request (id 42); the pump must answer.
@@ -1570,7 +1713,7 @@ mod tests {
         use crate::vpn::testkit::transport::MemoryTransport;
         use crate::vpn::transport::Transport;
 
-        let (mut client, mut server) = MemoryTransport::pair();
+        let (client, mut server) = MemoryTransport::pair();
         let (mut tun, tun_handle) = FakeTun::new();
         let shutdown = std::sync::Arc::new(Notify::new());
 
@@ -1580,7 +1723,8 @@ mod tests {
         let wire = f5_encap(&wrap_ip_in_ppp(&ip_packet));
 
         let pump = tokio::spawn(async move {
-            pump_packets(&mut client, &mut tun, &shutdown, 1, F5Deframer::new()).await
+            let mut link = Link::new(Box::new(client));
+            pump_packets(&mut link, &mut tun, &shutdown, 1, F5Deframer::new()).await
         });
 
         server.send(&wire[..6]).await.expect("send first part");

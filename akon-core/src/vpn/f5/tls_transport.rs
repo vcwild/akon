@@ -273,6 +273,15 @@ impl Transport for TlsTransport {
     async fn close(&mut self) -> io::Result<()> {
         self.stream.shutdown().await
     }
+
+    fn split(
+        self: Box<Self>,
+    ) -> (
+        Box<dyn crate::vpn::transport::TransportReader>,
+        Box<dyn crate::vpn::transport::TransportWriter>,
+    ) {
+        crate::vpn::transport::split_io(self.stream)
+    }
 }
 
 #[cfg(test)]

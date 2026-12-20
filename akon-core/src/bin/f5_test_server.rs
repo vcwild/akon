@@ -47,6 +47,15 @@ impl Transport for ServerTlsTransport {
     async fn close(&mut self) -> std::io::Result<()> {
         self.stream.shutdown().await
     }
+
+    fn split(
+        self: Box<Self>,
+    ) -> (
+        Box<dyn akon_core::vpn::transport::TransportReader>,
+        Box<dyn akon_core::vpn::transport::TransportWriter>,
+    ) {
+        akon_core::vpn::transport::split_io(self.stream)
+    }
 }
 
 fn env_or(key: &str, default: &str) -> String {

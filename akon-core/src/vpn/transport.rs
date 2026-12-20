@@ -12,6 +12,7 @@
 
 use async_trait::async_trait;
 use std::io;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// A bidirectional, ordered, reliable byte stream.
 ///
@@ -31,6 +32,61 @@ pub trait Transport: Send {
     /// Close the transport. Idempotent.
     async fn close(&mut self) -> io::Result<()> {
         Ok(())
+    }
+
+    /// Split into halves that can run in separate tasks, so a send that waits
+    /// for room in the socket buffer never holds up a receive.
+    fn split(self: Box<Self>) -> (Box<dyn TransportReader>, Box<dyn TransportWriter>);
+}
+
+/// The receiving half of a split [`Transport`].
+#[async_trait]
+pub trait TransportReader: Send {
+    /// Read up to `buf.len()` bytes. `Ok(0)` means the peer closed the stream.
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+/// The sending half of a split [`Transport`].
+#[async_trait]
+pub trait TransportWriter: Send {
+    /// Write the entire buffer, returning once all bytes are flushed.
+    async fn send(&mut self, data: &[u8]) -> io::Result<()>;
+
+    /// Close the sending direction. Idempotent.
+    async fn close(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Split any byte stream, such as a TLS stream, into transport halves.
+pub fn split_io<S>(stream: S) -> (Box<dyn TransportReader>, Box<dyn TransportWriter>)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (reader, writer) = tokio::io::split(stream);
+    (Box::new(IoReader(reader)), Box::new(IoWriter(writer)))
+}
+
+struct IoReader<R>(R);
+
+#[async_trait]
+impl<R: AsyncRead + Send + Unpin> TransportReader for IoReader<R> {
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).await
+    }
+}
+
+struct IoWriter<W>(W);
+
+#[async_trait]
+impl<W: AsyncWrite + Send + Unpin> TransportWriter for IoWriter<W> {
+    async fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.0.write_all(data).await?;
+        self.0.flush().await
+    }
+
+    async fn close(&mut self) -> io::Result<()> {
+        self.0.shutdown().await
     }
 }
 
