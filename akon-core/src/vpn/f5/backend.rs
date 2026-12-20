@@ -1749,6 +1749,7 @@ mod tests {
     }
 
     /// Run the pump on `link` alone, with no resume support.
+    #[cfg(feature = "test-actors")]
     async fn pump_packets(
         link: Link,
         tun: &mut dyn TunDevice,

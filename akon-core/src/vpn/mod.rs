@@ -7,6 +7,7 @@ pub mod state;
 // Network interruption detection and automatic reconnection
 pub mod health_check;
 pub mod reconnection;
+pub mod recovery;
 
 // Backend-agnostic connection boundary (durable abstraction).
 // Implemented by the native F5 backend and validated by the test actors framework.

@@ -39,7 +39,7 @@ pub mod netlink;
 #[cfg(target_os = "linux")]
 pub mod tun;
 
-pub use backend::NativeF5Backend;
+pub use backend::{NativeF5Backend, ResumeError};
 pub use teardown::{HostTeardownPlan, TeardownReport};
 pub use tls_transport::TlsTransport;
 

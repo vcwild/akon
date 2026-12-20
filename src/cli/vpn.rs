@@ -147,47 +147,36 @@ async fn run_vpn_on_native(
         "Ctrl-C".bright_cyan()
     );
 
-    // Supervise the connection. With a reconnection policy we run the full
-    // event-driven supervisor (reacts to drops immediately + health checks).
-    // Without a policy we still watch the event stream so we exit promptly when
-    // the tunnel drops (rather than hanging on a dead tunnel). Ctrl-C always wins.
-    if let Some(policy) = reconnection {
-        native_supervise(
-            config,
-            state_path,
-            &policy,
-            &mut stop,
-            &secrets,
-            &mut backend,
-            &mut events,
-        )
-        .await;
-    } else {
-        tokio::select! {
-            _ = stop.recv() => {
-                println!("\n{} Disconnecting...", "[..]".bright_yellow());
-            }
-            _ = async {
-                // Drain events; exit when the backend disconnects/fails or the
-                // stream closes (no reconnection configured).
-                loop {
-                    match events.recv().await {
-                        Some(akon_core::vpn::backend::LifecycleEvent::Disconnected { .. })
-                        | Some(akon_core::vpn::backend::LifecycleEvent::Failed { .. })
-                        | None => break,
-                        Some(_) => {}
-                    }
-                }
-            } => {
-                println!("\n{} VPN connection ended", "[..]".bright_yellow());
-            }
+    // Supervise until a stop. Recovery always runs; the optional health check
+    // from the [reconnection] settings is one more trigger for it.
+    let outcome = native_supervise(
+        config,
+        state_path,
+        reconnection.as_ref(),
+        &mut stop,
+        &secrets,
+        &mut backend,
+        &mut events,
+    )
+    .await;
+
+    stop_session(&mut backend, &mut events, true).await;
+    let _ = fs::remove_file(state_path);
+    match outcome {
+        Ok(()) => {
+            println!("{} VPN disconnected", "[OK]".bright_green().bold());
+            Ok(())
+        }
+        Err(e) => {
+            error!("recovery gave up: {e}");
+            eprintln!(
+                "{} {}",
+                "[ERROR]".bright_red().bold(),
+                format!("VPN stopped: {e}").bright_red()
+            );
+            Err(e)
         }
     }
-
-    stop_session(&mut backend, &mut events).await;
-    let _ = fs::remove_file(state_path);
-    println!("{} VPN disconnected", "[OK]".bright_green().bold());
-    Ok(())
 }
 
 /// Resolves when the user stops the supervisor: Ctrl-C, or SIGTERM from
@@ -228,17 +217,23 @@ impl StopSignal {
 #[cfg(target_os = "linux")]
 const STOP_DEADLINE: Duration = Duration::from_secs(14);
 
-/// Stop the session and wait until it has logged out and undone its host
-/// changes. When it runs out of time, akon replays the teardown plan itself.
+/// Stop the session and wait until it has undone its host changes, logging
+/// out first when `logout` is set. When it runs out of time, akon replays the
+/// teardown plan itself.
 #[cfg(target_os = "linux")]
 async fn stop_session(
     backend: &mut akon_core::vpn::f5::NativeF5Backend,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<akon_core::vpn::backend::LifecycleEvent>,
+    logout: bool,
 ) {
     use akon_core::vpn::backend::{LifecycleEvent, VpnBackend};
     use akon_core::vpn::f5::teardown::teardown_host;
 
-    let _ = VpnBackend::disconnect(backend);
+    if logout {
+        let _ = VpnBackend::disconnect(backend);
+    } else {
+        backend.abandon();
+    }
     let finished = tokio::time::timeout(STOP_DEADLINE, async {
         while let Some(event) = events.recv().await {
             if matches!(event, LifecycleEvent::Disconnected { .. }) {
@@ -294,7 +289,7 @@ async fn native_connect_once(
     ),
     AkonError,
 > {
-    use akon_core::vpn::backend::{Credentials, LifecycleEvent, VpnBackend};
+    use akon_core::vpn::backend::{Credentials, FailureKind, LifecycleEvent, VpnBackend};
     use akon_core::vpn::f5::NativeF5Backend;
 
     // Only print the connecting banner when running in the foreground; when we
@@ -393,8 +388,9 @@ async fn native_connect_once(
                     "[ERROR]".bright_red().bold(),
                     format!("Connection failed: {detail}").bright_red()
                 );
-                return Err(AkonError::Vpn(VpnError::ConnectionFailed {
-                    reason: detail,
+                return Err(AkonError::Vpn(match kind {
+                    FailureKind::Authentication => VpnError::AuthenticationFailed,
+                    _ => VpnError::ConnectionFailed { reason: detail },
                 }));
             }
             _ => {}
@@ -406,156 +402,200 @@ async fn native_connect_once(
     }))
 }
 
-/// In-process health-monitored supervision loop.
+/// Supervise the session until a stop.
 ///
-/// **Event-driven** supervision. Reacts immediately to the backend's lifecycle
-/// events — a `Disconnected { ServerClosed }` or `Failed` (the tunnel dropped on
-/// its own) triggers an instant reconnect, rather than waiting for a polling
-/// tick. A periodic HTTP health check is an additional safety net for *silent*
-/// failures (a tunnel that's up but not carrying traffic). Reconnects use a
-/// fresh OTP and swap in the new backend + its event stream. Exits on Ctrl-C or
-/// a user-requested disconnect.
+/// A lost tunnel connection, an ended session or a failed health check starts
+/// recovery on the ladder: resume the session over a new connection first, and
+/// log in again only when the server refuses the resume. Returns an error when
+/// recovery gives up, after an authentication rejection or after
+/// [`MAX_FAILURES`](akon_core::vpn::recovery::MAX_FAILURES) failed attempts in
+/// a row.
 #[cfg(target_os = "linux")]
 async fn native_supervise(
     config: &akon_core::config::VpnConfig,
     state_path: &std::path::Path,
-    policy: &akon_core::vpn::reconnection::ReconnectionPolicy,
+    policy: Option<&akon_core::vpn::reconnection::ReconnectionPolicy>,
     stop: &mut StopSignal,
     secrets: &LoginSecrets,
     backend: &mut akon_core::vpn::f5::NativeF5Backend,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<akon_core::vpn::backend::LifecycleEvent>,
-) {
+) -> Result<(), AkonError> {
     use akon_core::vpn::backend::LifecycleEvent;
     use akon_core::vpn::health_check::HealthChecker;
+    use akon_core::vpn::recovery::Ladder;
 
-    let checker = HealthChecker::new(
-        policy.health_check_endpoint.clone(),
-        Duration::from_secs(10),
-    )
-    .ok();
-    if checker.is_none() {
-        warn!("invalid health-check endpoint; relying on lifecycle events only");
-    }
-
-    let interval = Duration::from_secs(policy.health_check_interval_secs.max(1));
-    let mut consecutive_failures = 0u32;
+    let checker = policy.and_then(|policy| {
+        let checker = HealthChecker::new(
+            policy.health_check_endpoint.clone(),
+            Duration::from_secs(10),
+        )
+        .ok();
+        if checker.is_none() {
+            warn!("invalid health-check endpoint; relying on lifecycle events only");
+        }
+        checker
+    });
+    let (interval, threshold) = policy
+        .map(|policy| {
+            (
+                Duration::from_secs(policy.health_check_interval_secs.max(1)),
+                policy.consecutive_failures_threshold,
+            )
+        })
+        .unwrap_or((Duration::from_secs(3600), u32::MAX));
+    let mut health_failures = 0u32;
+    let mut ladder = Ladder::new(std::time::Instant::now());
 
     loop {
-        // Wait for the FIRST of: a lifecycle event (immediate reaction), the
-        // health-check interval elapsing, or Ctrl-C.
         let trigger = tokio::select! {
-            _ = stop.recv() => return,
+            _ = stop.recv() => return Ok(()),
             ev = events.recv() => SuperviseTrigger::Event(ev),
             _ = tokio::time::sleep(interval) => SuperviseTrigger::HealthTick,
         };
 
-        let need_reconnect = match trigger {
-            // --- React to a lifecycle event from the backend ---
-            SuperviseTrigger::Event(Some(LifecycleEvent::Disconnected { reason })) => {
-                if reason.is_user_requested() {
-                    info!("backend disconnected at user request; stopping supervision");
-                    return;
-                }
-                warn!("tunnel dropped (server closed); reconnecting immediately");
-                println!(
-                    "{} {}",
-                    "[RECONNECT]".bright_yellow(),
-                    "Tunnel dropped, reconnecting...".bright_yellow()
-                );
-                true
+        let cause = match trigger {
+            SuperviseTrigger::Event(Some(LifecycleEvent::HealthDegraded)) => {
+                "the tunnel connection was lost"
             }
-            SuperviseTrigger::Event(Some(LifecycleEvent::Failed { kind, detail })) => {
-                warn!("backend failed ({kind:?}: {detail}); reconnecting");
-                println!(
-                    "{} {}",
-                    "[RECONNECT]".bright_yellow(),
-                    "Connection failed, reconnecting...".bright_yellow()
-                );
-                true
+            SuperviseTrigger::Event(Some(LifecycleEvent::Disconnected { reason }))
+                if reason.is_user_requested() =>
+            {
+                return Ok(());
             }
-            // The event stream closed (sender dropped) → backend is gone.
-            SuperviseTrigger::Event(None) => {
-                warn!("backend event stream closed; reconnecting");
-                true
-            }
-            // Other events (LinkUp, etc.) — keep watching.
-            SuperviseTrigger::Event(Some(_)) => false,
-
-            // --- Periodic health check (safety net for silent failures) ---
+            SuperviseTrigger::Event(
+                Some(LifecycleEvent::Disconnected { .. } | LifecycleEvent::Failed { .. }) | None,
+            ) => "the session ended",
+            SuperviseTrigger::Event(Some(_)) => continue,
             SuperviseTrigger::HealthTick => {
-                if let Some(checker) = &checker {
-                    if checker.check().await.is_success() {
-                        consecutive_failures = 0;
-                        debug!("native health check OK");
-                        false
-                    } else {
-                        consecutive_failures += 1;
-                        warn!(
-                            "native health check failed ({}/{})",
-                            consecutive_failures, policy.consecutive_failures_threshold
-                        );
-                        if consecutive_failures >= policy.consecutive_failures_threshold {
-                            println!(
-                                "{} {}",
-                                "[RECONNECT]".bright_yellow(),
-                                "Connection unhealthy, reconnecting...".bright_yellow()
-                            );
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                } else {
-                    false
+                let Some(checker) = &checker else {
+                    continue;
+                };
+                if checker.check().await.is_success() {
+                    health_failures = 0;
+                    debug!("native health check OK");
+                    continue;
                 }
+                health_failures += 1;
+                warn!("native health check failed ({health_failures}/{threshold})");
+                if health_failures < threshold {
+                    continue;
+                }
+                "the health check failed"
             }
         };
 
-        if !need_reconnect {
-            continue;
+        warn!("{cause}; recovering");
+        println!(
+            "{} {}",
+            "[RECONNECT]".bright_yellow(),
+            format!("Recovering: {cause}").bright_yellow()
+        );
+        if !recover(
+            &mut ladder,
+            config,
+            state_path,
+            stop,
+            secrets,
+            backend,
+            events,
+        )
+        .await?
+        {
+            return Ok(());
         }
+        health_failures = 0;
+    }
+}
 
-        // --- Reconnect with exponential backoff, fresh OTP, new event stream ---
-        let _ = akon_core::vpn::backend::VpnBackend::disconnect(backend);
+/// Climb the recovery ladder until the tunnel carries traffic again. Returns
+/// `Ok(true)` once it does and `Ok(false)` on a stop.
+#[cfg(target_os = "linux")]
+async fn recover(
+    ladder: &mut akon_core::vpn::recovery::Ladder,
+    config: &akon_core::config::VpnConfig,
+    state_path: &std::path::Path,
+    stop: &mut StopSignal,
+    secrets: &LoginSecrets,
+    backend: &mut akon_core::vpn::f5::NativeF5Backend,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<akon_core::vpn::backend::LifecycleEvent>,
+) -> Result<bool, AkonError> {
+    use akon_core::vpn::f5::ResumeError;
+    use akon_core::vpn::recovery::{Rung, Step, MAX_FAILURES};
 
-        let mut delay: u64 = policy.base_interval_secs.max(1) as u64;
-        let max_delay: u64 = policy.max_interval_secs.max(1) as u64;
-        let multiplier: u64 = policy.backoff_multiplier.max(1) as u64;
-        let mut reconnected = false;
-        for attempt in 1..=policy.max_attempts {
-            // A stop interrupts the backoff wait.
-            tokio::select! {
-                _ = stop.recv() => return,
-                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+    let give_up = |reason: String| AkonError::Vpn(VpnError::ConnectionFailed { reason });
+    loop {
+        let now = std::time::Instant::now();
+        match ladder.next(now, jitter()) {
+            Step::Stop => {
+                return Err(give_up(format!(
+                    "{MAX_FAILURES} recovery attempts failed in a row"
+                )))
             }
-            match native_connect_once(config, state_path, secrets).await {
-                Ok((new_backend, new_events)) => {
-                    *backend = new_backend;
-                    *events = new_events;
-                    consecutive_failures = 0;
-                    reconnected = true;
-                    info!("native reconnection succeeded on attempt {attempt}");
-                    break;
-                }
-                Err(e) => {
-                    warn!("native reconnection attempt {attempt} failed: {e}");
-                    delay = (delay * multiplier).min(max_delay);
+            Step::Wait(gap) => {
+                debug!("next recovery attempt in {gap:?}");
+                tokio::select! {
+                    _ = stop.recv() => return Ok(false),
+                    _ = tokio::time::sleep(gap) => {}
                 }
             }
-        }
-
-        if !reconnected {
-            error!("native reconnection exhausted all attempts; giving up");
-            eprintln!(
-                "{} {}",
-                "[ERROR]".bright_red().bold(),
-                "Reconnection failed after all attempts".bright_red()
-            );
-            // Fail-safe: leave no half-configured tunnel and make status honest.
-            let _ = std::fs::remove_file(state_path);
-            return;
+            Step::Attempt(Rung::Resume) => {
+                ladder.started(Rung::Resume, now);
+                let resumed = tokio::select! {
+                    _ = stop.recv() => return Ok(false),
+                    resumed = backend.resume() => resumed,
+                };
+                match resumed {
+                    Ok(()) => {
+                        info!("resumed the session on a new connection");
+                        ladder.succeeded();
+                        return Ok(true);
+                    }
+                    Err(e @ ResumeError::Refused { .. }) => {
+                        warn!("{e}; logging in again");
+                        ladder.refused();
+                    }
+                    Err(e @ (ResumeError::Mismatch | ResumeError::NoSession)) => {
+                        info!("{e}; logging in again");
+                        ladder.needs_login();
+                    }
+                    Err(e) => {
+                        warn!("{e}");
+                        ladder.failed();
+                    }
+                }
+            }
+            Step::Attempt(Rung::Login) => {
+                ladder.started(Rung::Login, now);
+                stop_session(backend, events, false).await;
+                match native_connect_once(config, state_path, secrets).await {
+                    Ok((new_backend, new_events)) => {
+                        info!("logged in again with a new session");
+                        *backend = new_backend;
+                        *events = new_events;
+                        ladder.succeeded();
+                        return Ok(true);
+                    }
+                    Err(AkonError::Vpn(VpnError::AuthenticationFailed)) => {
+                        return Err(give_up("the server rejected the credentials".into()));
+                    }
+                    Err(e) => {
+                        warn!("login failed: {e}");
+                        ladder.failed();
+                    }
+                }
+            }
         }
     }
+}
+
+/// A random value from -1 to 1 for the ladder's jitter, taken from the clock.
+#[cfg(target_os = "linux")]
+fn jitter() -> f64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|t| t.subsec_nanos())
+        .unwrap_or(0);
+    f64::from(nanos % 2001) / 1000.0 - 1.0
 }
 
 /// What woke the supervisor's select loop.
