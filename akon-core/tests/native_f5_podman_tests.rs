@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akon_core::vpn::backend::{Credentials, LifecycleEvent, VpnBackend};
-use akon_core::vpn::f5::tls_transport::TlsTransport;
+use akon_core::vpn::f5::tls_transport::{client_config, TlsTransport};
 use akon_core::vpn::f5::NativeF5Backend;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
@@ -219,11 +219,7 @@ fn client_config_trusting(cert_pem: &[u8]) -> Arc<ClientConfig> {
     for item in rustls_pemfile::certs(&mut reader).flatten() {
         let _ = roots.add(item);
     }
-    Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    Arc::new(client_config(roots))
 }
 
 /// Host-side smoke test: the native backend connects to the containerized F5

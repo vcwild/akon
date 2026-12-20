@@ -101,7 +101,10 @@ impl LinuxTun {
         // The fd must be non-blocking for AsyncFd readiness-based I/O.
         let owned: OwnedFd = std_file.into();
         set_nonblocking(owned.as_raw_fd())?;
-        let fd = AsyncFd::new(owned)?;
+        // SAFETY: `owned` is an open TUN fd and the `AsyncFd` takes ownership of
+        // it. `OwnedFd::as_raw_fd` returns that same fd until the `AsyncFd` drops
+        // the `OwnedFd`, which is the only place the fd is closed.
+        let fd = unsafe { AsyncFd::register(owned) }.map_err(|e| e.into_parts().1)?;
 
         Ok(Self {
             fd,

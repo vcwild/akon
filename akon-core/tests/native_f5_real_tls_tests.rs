@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akon_core::vpn::backend::{Credentials, LifecycleEvent, VpnBackend};
-use akon_core::vpn::f5::tls_transport::TlsTransport;
+use akon_core::vpn::f5::tls_transport::{client_config, crypto_provider, TlsTransport};
 use akon_core::vpn::f5::NativeF5Backend;
 use akon_core::vpn::testkit::f5_server_actor::{F5ServerActor, F5ServerScript};
 use akon_core::vpn::transport::Transport;
@@ -67,7 +67,9 @@ fn make_pki(ip_literal: &str) -> TestPki {
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::try_from(key_pair.serialize_der()).expect("serialize private key");
 
-    let server_config = ServerConfig::builder()
+    let server_config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
         .with_no_client_auth()
         .with_single_cert(vec![cert_der.clone()], key_der)
         .expect("server config");
@@ -75,9 +77,7 @@ fn make_pki(ip_literal: &str) -> TestPki {
     // Client trusts exactly this cert.
     let mut roots = RootCertStore::empty();
     roots.add(cert_der).expect("add root");
-    let client_config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = client_config(roots);
 
     TestPki {
         server_config: Arc::new(server_config),

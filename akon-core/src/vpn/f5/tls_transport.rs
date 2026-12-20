@@ -18,6 +18,7 @@ use std::io;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::rustls::crypto::{ring, CryptoProvider};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::{client::TlsStream, TlsConnector};
@@ -31,10 +32,7 @@ impl TlsTransport {
     /// Connect to `host:port` and perform a TLS handshake validating against the
     /// webpki root store (production trust).
     pub async fn connect(host: &str, port: u16) -> io::Result<Self> {
-        let roots = webpki_roots_store();
-        let config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let config = client_config(webpki_roots_store());
         Self::connect_with_config(host, port, Arc::new(config)).await
     }
 
@@ -57,6 +55,25 @@ impl TlsTransport {
     }
 }
 
+/// The crypto provider for every TLS connection akon makes: ring.
+///
+/// rustls 0.23.48 deprecates the ring provider because it has no post-quantum key
+/// exchange. akon keeps ring so the handshake with the VPN server does not change.
+#[allow(deprecated)]
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(ring::default_provider())
+}
+
+/// Build a client config that trusts `roots`, using [`crypto_provider`] and
+/// rustls' safe default protocol versions, TLS 1.2 and TLS 1.3.
+pub fn client_config(roots: RootCertStore) -> ClientConfig {
+    ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("the ring provider supports TLS 1.2 and TLS 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
 /// Build a root store from the bundled webpki roots.
 fn webpki_roots_store() -> RootCertStore {
     let mut roots = RootCertStore::empty();
@@ -77,9 +94,7 @@ pub struct TlsTransportFactory {
 impl TlsTransportFactory {
     /// Create a factory connecting to `host:port` with production webpki trust.
     pub fn new(host: impl Into<String>, port: u16) -> Self {
-        let config = ClientConfig::builder()
-            .with_root_certificates(webpki_roots_store())
-            .with_no_client_auth();
+        let config = client_config(webpki_roots_store());
         Self {
             host: host.into(),
             port,

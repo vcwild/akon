@@ -20,6 +20,7 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use akon_core::vpn::f5::tls_transport::crypto_provider;
 use akon_core::vpn::testkit::f5_server_actor::{F5ServerActor, F5ServerScript};
 use akon_core::vpn::transport::Transport;
 use async_trait::async_trait;
@@ -88,7 +89,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::try_from(key_pair.serialize_der())?;
-    let server_config = ServerConfig::builder()
+    let server_config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)?;
     let acceptor = TlsAcceptor::from(Arc::new(server_config));

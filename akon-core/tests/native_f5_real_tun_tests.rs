@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use akon_core::vpn::backend::{Credentials, LifecycleEvent, VpnBackend};
 use akon_core::vpn::f5::dns::NoopDns;
-use akon_core::vpn::f5::tls_transport::TlsTransportFactory;
+use akon_core::vpn::f5::tls_transport::{client_config, crypto_provider, TlsTransportFactory};
 use akon_core::vpn::f5::tun::LinuxTun;
 use akon_core::vpn::f5::NativeF5Backend;
 use akon_core::vpn::testkit::f5_server_actor::{F5ServerActor, F5ServerScript};
@@ -105,15 +105,15 @@ fn make_pki() -> Pki {
     let cert = params.self_signed(&key).unwrap();
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
-    let server = ServerConfig::builder()
+    let server = ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
         .with_no_client_auth()
         .with_single_cert(vec![cert_der.clone()], key_der)
         .unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(cert_der).unwrap();
-    let client = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client = client_config(roots);
     Pki {
         server: Arc::new(server),
         client: Arc::new(client),
