@@ -402,10 +402,16 @@ async fn native_connect_once(
     }))
 }
 
+#[cfg(target_os = "linux")]
+use akon_core::vpn::f5::netwatch::NetChange;
+
 /// Supervise the session until a stop.
 ///
 /// A tunnel connection that is lost or stopped carrying traffic, an ended
-/// session or a failed health check starts recovery on the ladder: resume the session over a new connection first, and
+/// session or a failed health check starts recovery on the ladder. While the
+/// physical network is down, recovery waits for it. When the network comes
+/// back after a fault, a sleep or with the tunnel connection's local address
+/// gone, recovery starts at once. The ladder: resume the session over a new connection first, and
 /// log in again only when the server refuses the resume. Returns an error when
 /// recovery gives up, after an authentication rejection or after
 /// [`MAX_FAILURES`](akon_core::vpn::recovery::MAX_FAILURES) failed attempts in
@@ -445,12 +451,17 @@ async fn native_supervise(
         .unwrap_or((Duration::from_secs(3600), u32::MAX));
     let mut health_failures = 0u32;
     let mut ladder = Ladder::new(std::time::Instant::now());
+    let mut net = Network::watch(backend);
+    let mut clock = akon_core::vpn::f5::netwatch::SleepClock::new();
+    // A fault that came while the network was down, kept for its return.
+    let mut waiting: Option<String> = None;
 
     loop {
         let trigger = tokio::select! {
             _ = stop.recv() => return Ok(()),
             ev = events.recv() => SuperviseTrigger::Event(ev),
             _ = tokio::time::sleep(interval) => SuperviseTrigger::HealthTick,
+            change = net.next() => SuperviseTrigger::Network(change),
         };
 
         let cause = match trigger {
@@ -482,8 +493,38 @@ async fn native_supervise(
                 }
                 "the health check failed".to_string()
             }
+            SuperviseTrigger::Network(NetChange::Down) => {
+                info!("the physical network is down; recovery waits for it");
+                continue;
+            }
+            SuperviseTrigger::Network(NetChange::Up { slept, addresses }) => {
+                let address_gone = match backend.local_ip() {
+                    Some(std::net::IpAddr::V4(ip)) => !addresses.contains(&ip),
+                    _ => false,
+                };
+                match (waiting.take(), slept, address_gone) {
+                    (Some(cause), _, _) => cause,
+                    (None, Some(slept), _) => format!("the host slept {} s", slept.as_secs()),
+                    (None, None, true) => {
+                        "the tunnel connection's local address is gone".to_string()
+                    }
+                    (None, None, false) => {
+                        info!("the physical network is up");
+                        continue;
+                    }
+                }
+            }
         };
 
+        if !net.is_up() {
+            info!("{cause}; waiting for the physical network");
+            waiting = Some(cause);
+            continue;
+        }
+        let cause = match clock.slept() {
+            Some(slept) => format!("{cause}, after the host slept {} s", slept.as_secs()),
+            None => cause,
+        };
         warn!("{cause}; recovering");
         println!(
             "{} {}",
@@ -498,18 +539,61 @@ async fn native_supervise(
             secrets,
             backend,
             events,
+            &mut net,
         )
         .await?
         {
             return Ok(());
         }
+        // A login brings a new tun, so watch the network for that one.
+        net = Network::watch(backend);
         health_failures = 0;
     }
 }
 
-/// Climb the recovery ladder until the tunnel carries traffic again. Returns
-/// `Ok(true)` once it does and `Ok(false)` on a stop.
+/// The supervisor's view of the physical network. Without a watch it counts
+/// as up and never changes.
 #[cfg(target_os = "linux")]
+struct Network {
+    watch: Option<akon_core::vpn::f5::netwatch::NetWatch>,
+    up: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Network {
+    /// Watch the network around `backend`'s tun, and keep its server pin.
+    fn watch(backend: &akon_core::vpn::f5::NativeF5Backend) -> Self {
+        use akon_core::vpn::f5::netwatch::NetWatch;
+
+        let watch = backend.device().and_then(|device| {
+            NetWatch::open(&device, backend.server_pin())
+                .map_err(|e| warn!("cannot watch the network: {e}"))
+                .ok()
+        });
+        let up = watch.as_ref().map_or(true, NetWatch::is_up);
+        Self { watch, up }
+    }
+
+    fn is_up(&self) -> bool {
+        self.up
+    }
+
+    /// Wait for the next change. Waits forever without a watch.
+    async fn next(&mut self) -> NetChange {
+        let Some(watch) = self.watch.as_mut() else {
+            return std::future::pending().await;
+        };
+        let change = watch.next().await;
+        self.up = matches!(change, NetChange::Up { .. });
+        change
+    }
+}
+
+/// Climb the recovery ladder until the tunnel carries traffic again. Returns
+/// `Ok(true)` once it does and `Ok(false)` on a stop. No attempt starts while
+/// the physical network is down, and a resume starts at once when it returns.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 async fn recover(
     ladder: &mut akon_core::vpn::recovery::Ladder,
     config: &akon_core::config::VpnConfig,
@@ -518,12 +602,24 @@ async fn recover(
     secrets: &LoginSecrets,
     backend: &mut akon_core::vpn::f5::NativeF5Backend,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<akon_core::vpn::backend::LifecycleEvent>,
+    net: &mut Network,
 ) -> Result<bool, AkonError> {
     use akon_core::vpn::f5::ResumeError;
     use akon_core::vpn::recovery::{Rung, Step, MAX_FAILURES};
 
     let give_up = |reason: String| AkonError::Vpn(VpnError::ConnectionFailed { reason });
     loop {
+        if !net.is_up() {
+            info!("waiting for the physical network");
+            while !net.is_up() {
+                tokio::select! {
+                    _ = stop.recv() => return Ok(false),
+                    _ = net.next() => {}
+                }
+            }
+            info!("the physical network is back");
+            ladder.network_back();
+        }
         let now = std::time::Instant::now();
         match ladder.next(now, jitter()) {
             Step::Stop => {
@@ -536,6 +632,12 @@ async fn recover(
                 tokio::select! {
                     _ = stop.recv() => return Ok(false),
                     _ = tokio::time::sleep(gap) => {}
+                    change = net.next() => {
+                        if matches!(change, NetChange::Up { .. }) {
+                            info!("the physical network changed; trying again now");
+                            ladder.network_back();
+                        }
+                    }
                 }
             }
             Step::Attempt(Rung::Resume) => {
@@ -603,6 +705,7 @@ fn jitter() -> f64 {
 enum SuperviseTrigger {
     Event(Option<akon_core::vpn::backend::LifecycleEvent>),
     HealthTick,
+    Network(NetChange),
 }
 
 #[cfg(not(target_os = "linux"))]

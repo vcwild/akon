@@ -322,6 +322,8 @@ production run only adds the live appliance.
 
 akon notices a dead tunnel connection and resumes the session, so most drops need no new login. It treats the connection as dead when the server closes it, when sent data waits 3 s for an acknowledgement, or when nothing arrives for twice the server's poll interval plus 5 s, which is 65 s for a 30 s poll. It sends no extra traffic to the server to find out.
 
+akon also follows the physical network through rtnetlink. While the network is down, recovery waits. When it comes back, akon puts back the route that keeps the tunnel traffic off the tunnel, then resumes at once if a fault waited for the network, the host slept, or the address the tunnel connection used is gone.
+
 #### Additional configuration for reconnection
 
 Add a `[reconnection]` section to your config to enable automatic reconnection:
@@ -402,8 +404,8 @@ flowchart TB
     Threshold -->|Yes| Reconnect[🔄 Recovery<br/>resume, then login]
     Parser -.->|unacknowledged 3s<br/>silent 65s| Reconnect
 
-    Monitor -.->|NetworkManager D-Bus| NM[📶 Network Events<br/>WiFi/Ethernet Changes]
-    NM -.->|suspend/resume<br/>WiFi change| Reconnect
+    Monitor -.->|rtnetlink| NM[📶 Network Events<br/>link, address, route]
+    NM -.->|network back after<br/>a fault or a sleep| Reconnect
 
     Reconnect -->|resume gaps: 1s→2s→4s→8s→16s→30s| Connector
 

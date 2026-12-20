@@ -153,6 +153,12 @@ impl Ladder {
         self.rung = Rung::Login;
     }
 
+    /// The physical network came back: the next resume may go at once. The
+    /// gaps between logins stay, since they spare the login server.
+    pub fn network_back(&mut self) {
+        self.last_resume = None;
+    }
+
     /// Failed attempts in a row.
     pub fn failures(&self) -> u32 {
         self.failures
@@ -294,5 +300,31 @@ mod tests {
         ladder.failed();
 
         assert_eq!(ladder.next(t0 + S(3600), 0.0), Step::Stop);
+    }
+
+    #[test]
+    fn a_resume_goes_at_once_when_the_network_comes_back() {
+        let t0 = Instant::now();
+        let mut ladder = Ladder::new(t0);
+        for at in 0..4 {
+            ladder.started(Rung::Resume, t0 + S(at));
+            ladder.failed();
+        }
+        assert!(matches!(ladder.next(t0 + S(4), 0.0), Step::Wait(_)));
+
+        ladder.network_back();
+
+        assert_eq!(ladder.next(t0 + S(4), 0.0), Step::Attempt(Rung::Resume));
+    }
+
+    #[test]
+    fn the_login_gap_holds_when_the_network_comes_back() {
+        let t0 = Instant::now();
+        let mut ladder = Ladder::new(t0);
+        ladder.refused();
+
+        ladder.network_back();
+
+        assert_eq!(ladder.next(t0 + S(1), 0.0), Step::Wait(S(34)));
     }
 }

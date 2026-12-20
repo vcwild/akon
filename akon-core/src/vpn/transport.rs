@@ -44,6 +44,11 @@ pub trait Transport: Send {
     fn send_watch(&self) -> Option<Box<dyn SendWatch>> {
         None
     }
+
+    /// The local address of the connection, when it has one.
+    fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
 }
 
 /// What the kernel reports about data sent on a connection.

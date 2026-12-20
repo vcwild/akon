@@ -36,6 +36,10 @@ pub mod child;
 #[cfg(target_os = "linux")]
 pub mod netlink;
 
+// Watches the physical network and keeps the server pin. Linux-only.
+#[cfg(target_os = "linux")]
+pub mod netwatch;
+
 // Real Linux TUN device (production data plane). Linux-only.
 #[cfg(target_os = "linux")]
 pub mod tun;

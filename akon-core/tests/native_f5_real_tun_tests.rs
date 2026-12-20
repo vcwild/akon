@@ -55,14 +55,13 @@ fn isolated_netns() -> bool {
     let Ok(mut nl) = NetlinkSocket::open() else {
         return false;
     };
-    match nl.default_route() {
-        Ok(Some((gw, oif))) => {
-            let name = if_indextoname(oif).unwrap_or_default();
-            // Isolated iff the only default is loopback / unspecified gateway.
-            name.is_empty() || name == "lo" || gw.is_unspecified()
-        }
-        // No default route at all => isolated throwaway netns.
-        Ok(None) => true,
+    match nl.default_routes() {
+        // Isolated iff every default is loopback / unspecified gateway. No
+        // default route at all => isolated throwaway netns.
+        Ok(routes) => routes.iter().all(|route| {
+            let name = if_indextoname(route.oif).unwrap_or_default();
+            name.is_empty() || name == "lo" || route.gateway.is_unspecified()
+        }),
         Err(_) => false,
     }
 }

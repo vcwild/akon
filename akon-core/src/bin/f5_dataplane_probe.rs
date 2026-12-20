@@ -222,7 +222,8 @@ fn require_isolated_netns() -> Result<(), String> {
     // namespace (a throwaway netns has only lo / a lo-default, not a physical
     // uplink). This blocks accidentally setting the token on a real host.
     if let Ok(mut nl) = akon_core::vpn::f5::netlink::NetlinkSocket::open() {
-        if let Ok(Some((gw, oif))) = nl.default_route() {
+        if let Some(route) = nl.default_routes().ok().and_then(|r| r.into_iter().next()) {
+            let (gw, oif) = (route.gateway, route.oif);
             let name = akon_core::vpn::f5::netlink::if_indextoname(oif).unwrap_or_default();
             // A real uplink default has a non-loopback device and a real gateway.
             if !name.is_empty() && name != "lo" && !gw.is_unspecified() {

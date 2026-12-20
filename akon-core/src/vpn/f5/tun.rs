@@ -165,20 +165,16 @@ fn parse_cidr(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
 }
 
 /// Discover the host's current IPv4 default route as `(gateway, oif_index)` via
-/// netlink. Skips any default already pointing at a `tun*` interface (a stale
-/// akon route). Used by full-tunnel mode to pin the VPN server's own packets to
-/// the real gateway.
+/// netlink: the lowest-metric one that does not point at a `tun*` interface (a
+/// stale akon route). Used by full-tunnel mode to pin the VPN server's own
+/// packets to the real gateway.
 fn original_default_route() -> Option<(std::net::Ipv4Addr, u32)> {
     let mut nl = NetlinkSocket::open().ok()?;
-    let (gw, oif) = nl.default_route().ok()??;
-    // Skip a default that already points at a tun (stale akon route): resolve
-    // the oif's name and reject tun*.
-    if let Some(name) = if_indextoname(oif) {
-        if name.starts_with("tun") {
-            return None;
-        }
-    }
-    Some((gw, oif))
+    nl.default_routes()
+        .ok()?
+        .into_iter()
+        .find(|route| !if_indextoname(route.oif).is_some_and(|name| name.starts_with("tun")))
+        .map(|route| (route.gateway, route.oif))
 }
 
 /// Convert a dotted netmask to a CIDR prefix length (e.g. 255.255.0.0 -> 16).
@@ -318,9 +314,6 @@ impl TunDevice for LinuxTun {
                                     if debug {
                                         eprintln!("[tun-cfg] pinned VPN server {server}/32 via original gw {orig_gw}");
                                     }
-                                    // Persist for out-of-process teardown: this route
-                                    // is NOT device-bound and won't die with the tun.
-                                    self.plan.extra_routes.push(format!("{server}/32"));
                                 }
                                 Err(e) => eprintln!("[tun-cfg] WARN pin server route failed: {e}"),
                             }
@@ -330,6 +323,16 @@ impl TunDevice for LinuxTun {
                     }
                 }
                 None => eprintln!("[tun-cfg] WARN: no original default route; cannot pin server"),
+            }
+            // Persist the pin for out-of-process teardown, whether or not it is
+            // in place now: the route is not device-bound, so it outlives the
+            // tun, and the network watch puts it back after a network change.
+            if let Some(server) = config
+                .server_ip
+                .as_deref()
+                .filter(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
+            {
+                self.plan.extra_routes.push(format!("{server}/32"));
             }
             // 2) Override the default with two /1 routes via the tun.
             for (dest, prefix) in [

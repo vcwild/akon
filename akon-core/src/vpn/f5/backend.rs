@@ -48,6 +48,8 @@ struct Shared {
     logout_cookie: Option<String>,
     /// Set by [`NativeF5Backend::abandon`]: stop without logging out.
     abandon: bool,
+    /// The local address of the connection that carries the tunnel.
+    local_ip: Option<IpAddr>,
     /// Negotiated DNS servers (dotted), exposed via [`NativeF5Backend::negotiated_dns`]
     /// so callers can resolve VPN-only names through the tunnel.
     dns: Vec<String>,
@@ -244,6 +246,26 @@ impl NativeF5Backend {
     /// [`crate::vpn::f5::teardown::teardown_host`].
     pub fn teardown_plan(&self) -> crate::vpn::f5::HostTeardownPlan {
         self.shared.lock().expect("poisoned").teardown_plan.clone()
+    }
+
+    /// The tun device's name, once the host is configured.
+    pub fn device(&self) -> Option<String> {
+        self.teardown_plan().device
+    }
+
+    /// The server address whose pin route the teardown plan removes, so a
+    /// network watch may put that route back.
+    pub fn server_pin(&self) -> Option<Ipv4Addr> {
+        let server = self.server_ip?;
+        self.teardown_plan()
+            .extra_routes
+            .contains(&format!("{server}/32"))
+            .then_some(server)
+    }
+
+    /// The local address of the connection that carries the tunnel now.
+    pub fn local_ip(&self) -> Option<IpAddr> {
+        self.shared.lock().expect("poisoned").local_ip
     }
 }
 
@@ -786,11 +808,13 @@ struct Link {
     sender: SenderTask,
     /// Reads the socket's TCP state. The pump takes it.
     watch: Option<Box<dyn crate::vpn::transport::SendWatch>>,
+    local_ip: Option<IpAddr>,
 }
 
 impl Link {
     fn new(transport: Box<dyn Transport>) -> Self {
         let watch = transport.send_watch();
+        let local_ip = transport.local_addr().map(|addr| addr.ip());
         let (reader, mut writer) = transport.split();
         let (outbox, mut queue) = mpsc::channel::<Vec<u8>>(OUTBOX_FRAMES);
         let handle = tokio::spawn(async move {
@@ -810,6 +834,7 @@ impl Link {
             outbox,
             sender,
             watch,
+            local_ip,
         }
     }
 
@@ -1212,6 +1237,16 @@ impl Pump<'_> {
         let mut attempt: Option<Attempt> = None;
         let mut waiting: Vec<ResumeReply> = Vec::new();
         let mut liveness = Liveness::new(link.as_mut().and_then(|current| current.watch.take()));
+        self.publish_local_ip(link.as_ref());
+        // Packets for the server that the routes send into the tun would loop:
+        // the pin route is gone until the network watch puts it back.
+        let loop_guard = self
+            .config
+            .server_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+            .map(|ip| ip.octets());
+        let mut loops_dropped = 0u64;
 
         loop {
             tokio::select! {
@@ -1221,6 +1256,12 @@ impl Pump<'_> {
                     Ok(0) | Err(_) => {
                         debug_log!("[f5-data] session ended: TUN device closed");
                         return DisconnectReason::LinkLost;
+                    }
+                    Ok(n) if loop_guard.is_some_and(|server| to_server(&tun_buf[..n], server)) => {
+                        loops_dropped += 1;
+                        if loops_dropped == 1 {
+                            debug_log!("[f5-data] dropped a packet for the VPN server that the routes sent into the tunnel");
+                        }
                     }
                     Ok(n) => {
                         out_pkts += 1;
@@ -1312,6 +1353,7 @@ impl Pump<'_> {
                             let mut taken = Link::new(resumed.transport);
                             liveness.restart(taken.watch.take());
                             *link = Some(taken);
+                            self.publish_local_ip(link.as_ref());
                             magic = resumed.up.magic;
                             deframer = resumed.up.deframer;
                             self.reported = false;
@@ -1347,6 +1389,13 @@ impl Pump<'_> {
         }
     }
 
+    /// Record the local address of the connection that carries the tunnel.
+    fn publish_local_ip(&self, link: Option<&Link>) {
+        if let Some(current) = link {
+            self.channels.shared.lock().expect("poisoned").local_ip = current.local_ip;
+        }
+    }
+
     /// Tell the supervisor about `fault`, unless it already recovers.
     fn report(&mut self, fault: TunnelFault) {
         if !self.reported {
@@ -1357,6 +1406,11 @@ impl Pump<'_> {
                 .send(LifecycleEvent::HealthDegraded { fault });
         }
     }
+}
+
+/// Whether an IP packet from the tun is IPv4 and addressed to `server`.
+fn to_server(packet: &[u8], server: [u8; 4]) -> bool {
+    packet.len() >= 20 && packet[0] >> 4 == 4 && packet[16..20] == server
 }
 
 /// The Echo-Reply for a server LCP Echo-Request, or `None` for any other frame.
@@ -1813,6 +1867,19 @@ mod tests {
         magic: u32,
         events: UnboundedSender<LifecycleEvent>,
     ) -> crate::vpn::backend::DisconnectReason {
+        pump_configured(link, tun, shutdown, magic, TunConfig::default(), events).await
+    }
+
+    /// Run the pump on `link` alone with the host configuration `config`.
+    #[cfg(feature = "test-actors")]
+    async fn pump_configured(
+        link: Link,
+        tun: &mut dyn TunDevice,
+        shutdown: &Arc<Notify>,
+        magic: u32,
+        config: TunConfig,
+        events: UnboundedSender<LifecycleEvent>,
+    ) -> crate::vpn::backend::DisconnectReason {
         let (_requests, resumes) = mpsc::channel(1);
         let mut channels = SessionChannels {
             events,
@@ -1824,7 +1891,7 @@ mod tests {
             tun,
             channels: &mut channels,
             ticket: None,
-            config: TunConfig::default(),
+            config,
             ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             device: "tun0".to_string(),
             reported: false,
@@ -2432,5 +2499,64 @@ mod tests {
             fault: TunnelFault::Closed,
         };
         assert_eq!((lost, lost_again), (closed.clone(), closed));
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn packets_for_the_server_never_enter_the_tunnel() {
+        use crate::vpn::f5::framing::F5Deframer;
+        use crate::vpn::testkit::fake_tun::FakeTun;
+        use crate::vpn::testkit::transport::MemoryTransport;
+
+        let (client, mut server) = MemoryTransport::pair();
+        let (mut tun, tun_handle) = FakeTun::new();
+        let shutdown = Arc::new(Notify::new());
+        let (events, _reports) = mpsc::unbounded_channel();
+        let config = TunConfig {
+            server_ip: Some("203.0.113.10".into()),
+            ..TunConfig::default()
+        };
+        let pump = tokio::spawn(async move {
+            let link = Link::new(Box::new(client));
+            pump_configured(link, &mut tun, &shutdown, 1, config, events).await
+        });
+        let to = |dest: [u8; 4]| {
+            let mut packet = ip_packet();
+            packet[16..20].copy_from_slice(&dest);
+            packet
+        };
+
+        tun_handle.inject_from_os(to([203, 0, 113, 10]));
+        tun_handle.inject_from_os(to([198, 51, 100, 7]));
+
+        let mut deframer = F5Deframer::new();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(5), server.recv(&mut buf))
+            .await
+            .expect("a frame arrives")
+            .unwrap();
+        let frames = deframer.push(&buf[..n]).unwrap();
+        let delivered: Vec<&[u8]> = frames
+            .iter()
+            .filter_map(|ppp| ppp_payload_if_ip(ppp))
+            .collect();
+        assert_eq!(delivered, vec![&to([198, 51, 100, 7])[..]]);
+
+        pump.abort();
+    }
+
+    #[test]
+    fn only_ipv4_packets_for_the_server_match_the_loop_guard() {
+        let server = [203, 0, 113, 10];
+        let mut v4 = vec![0u8; 20];
+        v4[0] = 0x45;
+        v4[16..20].copy_from_slice(&server);
+        let mut v6 = v4.clone();
+        v6[0] = 0x60;
+
+        assert!(to_server(&v4, server));
+        assert!(!to_server(&v4, [203, 0, 113, 11]));
+        assert!(!to_server(&v6, server));
+        assert!(!to_server(&v4[..19], server));
     }
 }

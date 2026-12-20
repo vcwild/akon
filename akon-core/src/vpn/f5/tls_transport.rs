@@ -288,6 +288,10 @@ impl Transport for TlsTransport {
         let fd = tcp.as_fd().try_clone_to_owned().ok()?;
         Some(Box::new(TcpSendWatch(fd)))
     }
+
+    fn local_addr(&self) -> Option<SocketAddr> {
+        self.stream.get_ref().0.local_addr().ok()
+    }
 }
 
 /// Reads `TCP_INFO` from its own copy of the socket descriptor, so the socket
