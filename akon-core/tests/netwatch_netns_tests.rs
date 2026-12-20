@@ -19,6 +19,9 @@ use akon_core::vpn::f5::tun::LinuxTun;
 const SERVER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const ANY: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+const HALF: Ipv4Addr = Ipv4Addr::new(128, 0, 0, 0);
+const PHY_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+const TUN_IP: Ipv4Addr = Ipv4Addr::new(10, 20, 30, 40);
 
 fn runnable() -> bool {
     if std::env::var("AKON_RUN_TUN_TESTS").as_deref() != Ok("1") {
@@ -54,21 +57,16 @@ async fn the_watch_follows_the_network_and_keeps_the_pin() {
     let vpn_i = if_nametoindex(vpn.name()).unwrap();
     let phy_i = if_nametoindex(phy.name()).unwrap();
     nl.link_up(phy_i).unwrap();
-    nl.addr_add(phy_i, Ipv4Addr::new(192, 0, 2, 2), 24).unwrap();
+    nl.addr_add(phy_i, PHY_IP, 24).unwrap();
     nl.route_add_via(ANY, 0, GATEWAY, phy_i, true).unwrap();
     nl.link_up(vpn_i).unwrap();
-    nl.addr_add(vpn_i, Ipv4Addr::new(10, 20, 30, 40), 32)
-        .unwrap();
+    nl.addr_add(vpn_i, TUN_IP, 32).unwrap();
     nl.route_add_dev(ANY, 1, vpn_i, true).unwrap();
-    nl.route_add_dev(Ipv4Addr::new(128, 0, 0, 0), 1, vpn_i, true)
-        .unwrap();
+    nl.route_add_dev(HALF, 1, vpn_i, true).unwrap();
     nl.route_add_via(SERVER, 32, GATEWAY, phy_i, true).unwrap();
 
     let mut watch = NetWatch::open(vpn.name(), Some(SERVER)).unwrap();
-    assert!(
-        watch.is_up(),
-        "a tun with an address and a default route is up"
-    );
+    assert!(watch.is_up(), "the physical link is up");
 
     // The kernel drops the pin, so the server's packets would enter the tun.
     nl.route_del(SERVER, 32).unwrap();
@@ -91,9 +89,6 @@ async fn the_watch_follows_the_network_and_keeps_the_pin() {
     let NetChange::Up { addresses, .. } = change else {
         panic!("{change:?}");
     };
-    assert!(addresses.contains(&Ipv4Addr::new(192, 0, 2, 2)));
-    assert!(
-        !addresses.contains(&Ipv4Addr::new(10, 20, 30, 40)),
-        "not the tun"
-    );
+    assert!(addresses.contains(&PHY_IP));
+    assert!(!addresses.contains(&TUN_IP), "not the tun");
 }
