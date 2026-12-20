@@ -99,7 +99,7 @@ impl<W: AsyncWrite + Send + Unpin> TransportWriter for IoWriter<W> {
 /// production and an in-memory implementation (backed by the fake F5 server) in
 /// tests.
 #[async_trait]
-pub trait TransportFactory: Send {
+pub trait TransportFactory: Send + Sync {
     /// Open a new connection to the configured server.
     async fn connect(&self) -> io::Result<Box<dyn Transport>>;
 }

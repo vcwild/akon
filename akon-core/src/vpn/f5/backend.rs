@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 
 static HANDLE_SEQ: AtomicU64 = AtomicU64::new(5000);
 
@@ -44,6 +44,8 @@ struct Shared {
     /// Cookie header + host captured during the handshake, needed for the
     /// HTTP logout during teardown.
     logout_cookie: Option<String>,
+    /// Set by [`NativeF5Backend::abandon`]: stop without logging out.
+    abandon: bool,
     /// Negotiated DNS servers (dotted), exposed via [`NativeF5Backend::negotiated_dns`]
     /// so callers can resolve VPN-only names through the tunnel.
     dns: Vec<String>,
@@ -77,6 +79,8 @@ pub struct NativeF5Backend {
     /// Signalled by [`disconnect`] to stop the data-plane pump and trigger
     /// graceful teardown.
     shutdown: Arc<Notify>,
+    /// Resume requests for the running session task.
+    resumes: Option<mpsc::Sender<ResumeReply>>,
 }
 
 impl NativeF5Backend {
@@ -116,6 +120,7 @@ impl NativeF5Backend {
             host,
             shared: Arc::new(Mutex::new(Shared::default())),
             shutdown: Arc::new(Notify::new()),
+            resumes: None,
         }
     }
 
@@ -138,7 +143,28 @@ impl NativeF5Backend {
             host,
             shared: Arc::new(Mutex::new(Shared::default())),
             shutdown: Arc::new(Notify::new()),
+            resumes: None,
         }
+    }
+
+    /// Resume the session over a new connection to the pinned server and switch
+    /// the tunnel to it. The running connection stays in use until the new one
+    /// is ready, so this is safe to call while the old one still works.
+    pub async fn resume(&self) -> Result<(), ResumeError> {
+        let requests = self.resumes.as_ref().ok_or(ResumeError::NoSession)?;
+        let (reply, answer) = oneshot::channel();
+        requests
+            .send(reply)
+            .await
+            .map_err(|_| ResumeError::NoSession)?;
+        answer.await.unwrap_or(Err(ResumeError::NoSession))
+    }
+
+    /// Stop the session without logging out, because it is being replaced or
+    /// the server has already ended it.
+    pub fn abandon(&mut self) {
+        self.shared.lock().expect("poisoned").abandon = true;
+        let _ = VpnBackend::disconnect(self);
     }
 
     /// Pin tunnel packets for `addr` to the physical network instead of the
@@ -296,6 +322,8 @@ impl VpnBackend for NativeF5Backend {
         let shared = Arc::clone(&self.shared);
         let shutdown = Arc::clone(&self.shutdown);
         let (tx, rx) = mpsc::unbounded_channel();
+        let (resume_tx, resumes) = mpsc::channel(4);
+        self.resumes = Some(resume_tx);
 
         tokio::spawn(async move {
             let _ = tx.send(LifecycleEvent::Connecting);
@@ -356,31 +384,44 @@ impl VpnBackend for NativeF5Backend {
                 }
             };
 
-            // --- Data plane: pump packets until disconnect or transport EOF ---
-            let mut link = Link::new(transport);
+            // --- Data plane: pump packets until a stop, resuming as asked ---
+            let ticket = factory.map(|factory| ResumeTicket {
+                factory: Arc::from(factory),
+                host: host.clone(),
+                opts: session.opts.clone(),
+                server_ip,
+            });
+            let logout_factory = ticket.as_ref().map(|t| Arc::clone(&t.factory));
+            let mut channels = SessionChannels {
+                events: tx,
+                shared,
+                shutdown,
+                resumes,
+            };
+            let mut link = Some(Link::new(transport));
             let reason = run_data_plane(
                 &mut link,
                 tun.as_mut(),
                 dns.as_mut(),
                 &mut session,
-                &tx,
-                &shared,
-                &shutdown,
+                ticket,
+                &mut channels,
             )
             .await;
 
             // --- Teardown: close the tunnel, log out on a stop, undo host changes ---
-            close_session(link, factory, &host, &session.cookie_header, &reason).await;
+            let logout =
+                reason.is_user_requested() && !channels.shared.lock().expect("poisoned").abandon;
+            close_session(link, logout_factory, &host, &session.cookie_header, logout).await;
             // The TUN device undoes the host changes when it is dropped. That
             // runs blocking netlink and `resolvectl` calls, so it runs on a
             // blocking thread.
             let _ = tokio::task::spawn_blocking(move || drop(tun)).await;
 
-            shared.lock().expect("poisoned").alive = false;
-            // Emit the ACTUAL reason: UserRequested (we called disconnect) vs
-            // ServerClosed (the tunnel dropped on its own). The supervisor uses
-            // this to decide whether to reconnect.
-            let _ = tx.send(LifecycleEvent::Disconnected { reason });
+            channels.shared.lock().expect("poisoned").alive = false;
+            let _ = channels
+                .events
+                .send(LifecycleEvent::Disconnected { reason });
         });
 
         Ok(rx)
@@ -648,8 +689,7 @@ fn resolve_target(current: &str, location: &str) -> String {
 struct Session {
     /// `Cookie` header value (`MRHSession=..; F5_ST=..`) for the logout request.
     cookie_header: String,
-    /// PPP magic number (for LCP terminate framing).
-    #[allow(dead_code)]
+    /// PPP magic number, for Echo-Replies.
     magic: u32,
     /// The tunnel interface name (e.g. `tun0`).
     device: String,
@@ -659,6 +699,8 @@ struct Session {
     tun_config: TunConfig,
     /// Bytes of a frame that arrived with the end of PPP setup.
     deframer: F5Deframer,
+    /// The tunnel options from the login, which a resume sends again.
+    opts: F5Options,
 }
 
 /// Run the F5 control-plane handshake, emitting lifecycle events and returning
@@ -695,59 +737,14 @@ async fn run_handshake(
         .await?;
     let opts = parse_options(&String::from_utf8_lossy(&options_resp.body))?;
 
-    // --- 3. Tunnel upgrade (no Cookie; auth via sess+Z query params) ---
+    // --- 3. Tunnel upgrade (no Cookie; auth via sess+Z query params) and PPP ---
     // This connection must stay OPEN for PPP, so we ensure a live connection and
     // send the request directly (not through `request`, which may drop on close).
-    let myvpn = build_myvpn_path(&opts);
     conn.ensure_connected().await?;
     let transport = conn.current.as_mut().expect("connected for /myvpn");
-    let upgrade = send_request(transport.as_mut(), &HttpRequest::get(&myvpn, host)).await?;
-    if upgrade.status != 200 && upgrade.status != 201 {
-        return Err(F5Error::TunnelUpgradeRejected(upgrade.status));
-    }
-    let assigned_ip = upgrade
-        .header("x-vpn-client-ip")
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-
-    // --- 4. PPP negotiation to network up (over the now-open tunnel transport) ---
+    let up = open_tunnel(transport.as_mut(), host, &opts, server_ip).await?;
     let device = device.to_string();
-    let (negotiator, deframer) = run_ppp(transport.as_mut(), &upgrade.leftover).await?;
-
-    // Resolve the final IP: prefer the PPP-negotiated address; fall back to the
-    // header-assigned one.
-    let ip = negotiator
-        .negotiated_ipv4()
-        .map(|o| std::net::Ipv4Addr::from(o).to_string())
-        .or(if assigned_ip.is_empty() {
-            None
-        } else {
-            Some(assigned_ip.clone())
-        })
-        .unwrap_or_else(|| "0.0.0.0".to_string());
-
-    let parsed_ip = ip
-        .parse()
-        .unwrap_or_else(|_| "0.0.0.0".parse().expect("valid"));
-
-    // Build the TUN configuration from what was negotiated.
-    // Resolve the VPN server to an IP so full-tunnel mode can pin its packets to
-    // the original gateway (keeping the encrypted tunnel off the tunnel).
-
-    let tun_config = TunConfig {
-        ipv4: Some(ip.clone()),
-        // Derive the MTU from the negotiated MRU (was a fixed 1400).
-        mtu: Some(negotiator.negotiated_mtu()),
-        dns: negotiator
-            .dns_servers()
-            .into_iter()
-            .map(|o| std::net::Ipv4Addr::from(o).to_string())
-            .collect(),
-        domains: opts.domains.clone(),
-        routes: opts.routes.clone(),
-        default_gateway: opts.default_gateway,
-        server_ip: server_ip.map(|ip| ip.to_string()),
-    };
+    let tun_config = up.tun_config;
 
     {
         let mut g = shared.lock().expect("poisoned");
@@ -765,11 +762,12 @@ async fn run_handshake(
     // emitted from `run_data_plane` once the TUN is actually configured.
     Ok(Session {
         cookie_header,
-        magic: negotiator.magic(),
+        magic: up.magic,
         device,
-        parsed_ip,
+        parsed_ip: up.ip,
         tun_config,
-        deframer,
+        deframer: up.deframer,
+        opts,
     })
 }
 
@@ -859,22 +857,24 @@ impl Drop for SenderTask {
     }
 }
 
-/// The bidirectional data-plane pump. Runs until [`disconnect`](NativeF5Backend::disconnect)
-/// signals `shutdown`, the transport closes, or the TUN device closes.
+/// Configure the host for the tunnel, then pump packets until a stop. Runs
+/// until [`disconnect`](NativeF5Backend::disconnect) signals `shutdown` or the
+/// TUN device closes.
 ///
 /// - OS → tunnel: read an IP packet from the TUN device, F5-encapsulate it, send
 ///   it over the transport.
 /// - tunnel → OS: read from the transport, F5-decapsulate, and write each IP
 ///   packet to the TUN device (ignoring any residual PPP control frames).
 async fn run_data_plane(
-    link: &mut Link,
+    link: &mut Option<Link>,
     tun: &mut dyn TunDevice,
     dns: &mut dyn DnsApplier,
     session: &mut Session,
-    tx: &UnboundedSender<LifecycleEvent>,
-    shared: &Arc<Mutex<Shared>>,
-    shutdown: &Arc<Notify>,
+    ticket: Option<ResumeTicket>,
+    channels: &mut SessionChannels,
 ) -> crate::vpn::backend::DisconnectReason {
+    let tx = &channels.events;
+    let shared = &channels.shared;
     // Configure the OS interface with the negotiated parameters. This is the
     // step that actually makes the tunnel usable (address, MTU, routes). If it
     // fails we must NOT pretend to be connected: surface a `Failed` event so
@@ -945,14 +945,17 @@ async fn run_data_plane(
 
     // Run the pump until it exits, then always revert DNS. The exit reason tells
     // the caller whether WE requested the disconnect or the tunnel dropped.
-    let reason = pump_packets(
-        link,
+    let mut pump = Pump {
         tun,
-        shutdown,
-        session.magic,
-        std::mem::take(&mut session.deframer),
-    )
-    .await;
+        channels,
+        ticket,
+        config: session.tun_config.clone(),
+        ip: session.parsed_ip,
+        device: session.device.clone(),
+    };
+    let reason = pump
+        .run(link, session.magic, std::mem::take(&mut session.deframer))
+        .await;
     let _ = dns.revert(&session.device).await;
     reason
 }
@@ -963,131 +966,371 @@ async fn run_data_plane(
 /// facts we actually care about.
 const DATA_LOG_EVERY: u64 = 500;
 
-/// The inner packet-forwarding loop (separated so DNS revert always runs on
-/// exit). Returns the reason the pump stopped: `UserRequested` if `disconnect`
-/// signalled shutdown, otherwise `ServerClosed` (transport/TUN ended).
-///
-/// Keeps the tunnel alive against the F5 server's dead-peer-detection by
-/// REPLYING to the server's LCP Echo-Requests with an Echo-Reply carrying
-/// `magic`. The server polls (~every 30 s) and tears the tunnel down after a
-/// few unanswered (~149 s); answering is the only liveness signal it waits on,
-/// so akon does not proactively ping (`out_pkts` is throughput logging only).
-async fn pump_packets(
-    link: &mut Link,
-    tun: &mut dyn TunDevice,
-    shutdown: &Arc<Notify>,
+/// How long a whole resume attempt may take.
+const RESUME_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long `/myvpn`, PPP and IPCP may take on a resume connection.
+const TUNNEL_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Why a resume did not switch the tunnel to a new connection.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ResumeError {
+    /// The server answered `/myvpn` with something other than the tunnel
+    /// upgrade, usually because the session expired.
+    #[error("the server refused the resume with HTTP {status}, {} s after the tunnel last carried traffic", idle.as_secs())]
+    Refused {
+        /// The HTTP status of the answer.
+        status: u16,
+        /// Time since the tunnel last carried traffic, suspended time included.
+        idle: Duration,
+    },
+    /// The resumed tunnel has a different address, DNS servers or routes, so
+    /// the host configuration has to be rebuilt.
+    #[error("the resumed tunnel has a different address, DNS servers or routes")]
+    Mismatch,
+    /// The attempt failed or ran out of time.
+    #[error("resume failed: {0}")]
+    Failed(String),
+    /// No session is running, or it cannot open new connections.
+    #[error("no session to resume")]
+    NoSession,
+}
+
+/// Where a session task sends the answer to one resume request.
+type ResumeReply = oneshot::Sender<Result<(), ResumeError>>;
+
+/// Everything a resume needs, kept from the login.
+#[derive(Clone)]
+struct ResumeTicket {
+    factory: Arc<dyn TransportFactory>,
+    host: String,
+    opts: F5Options,
+    server_ip: Option<Ipv4Addr>,
+}
+
+/// A tunnel whose `/myvpn` upgrade and PPP setup finished.
+struct TunnelUp {
     magic: u32,
-    mut deframer: F5Deframer,
-) -> crate::vpn::backend::DisconnectReason {
-    use crate::vpn::backend::DisconnectReason;
-    use crate::vpn::f5::http::debug_log;
-    let mut tun_buf = vec![0u8; 4096];
-    let mut net_buf = vec![0u8; 4096];
-    let debug = crate::vpn::f5::http::debug_enabled();
-    let (mut out_pkts, mut in_pkts) = (0u64, 0u64);
+    deframer: F5Deframer,
+    tun_config: TunConfig,
+    ip: IpAddr,
+}
 
-    // DPD: the F5 server sends LCP Echo-Requests and tears the tunnel down at
-    // its ~149 s DPD timeout if we do not answer. We REPLY to those (see the
-    // tunnel->OS path below) rather than proactively pinging — testing whether
-    // replying alone is sufficient (it is what the server's liveness check
-    // actually waits on). If a soak shows the server does NOT poll us, restore
-    // the proactive Echo-Request sender (git history: lcp_echo_request on a
-    // 20 s interval).
+/// A new connection that carries a resumed tunnel.
+struct Resumed {
+    transport: Box<dyn Transport>,
+    up: TunnelUp,
+}
 
-    loop {
-        tokio::select! {
-            _ = shutdown.notified() => return DisconnectReason::UserRequested,
+/// A pending resume attempt.
+type Attempt =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Resumed, ResumeError>> + Send>>;
 
-            _ = link.sender.finished() => {
-                debug_log!("[f5-data] tunnel ended: transport send failed");
-                return DisconnectReason::ServerClosed;
-            }
+/// Send `/myvpn` on `transport` and run PPP to the network phase.
+async fn open_tunnel(
+    transport: &mut dyn Transport,
+    host: &str,
+    opts: &F5Options,
+    server_ip: Option<Ipv4Addr>,
+) -> Result<TunnelUp, F5Error> {
+    let myvpn = build_myvpn_path(opts);
+    let upgrade = send_request(transport, &HttpRequest::get(&myvpn, host)).await?;
+    if upgrade.status != 200 && upgrade.status != 201 {
+        return Err(F5Error::TunnelUpgradeRejected(upgrade.status));
+    }
+    let assigned_ip = upgrade
+        .header("x-vpn-client-ip")
+        .map(|s| s.to_string())
+        .unwrap_or_default();
 
-            // OS -> tunnel
-            r = tun.read_packet(&mut tun_buf) => {
-                match r {
+    let (negotiator, deframer) = run_ppp(transport, &upgrade.leftover).await?;
+
+    // Prefer the PPP-negotiated address; fall back to the header-assigned one.
+    let ip = negotiator
+        .negotiated_ipv4()
+        .map(|o| Ipv4Addr::from(o).to_string())
+        .or(if assigned_ip.is_empty() {
+            None
+        } else {
+            Some(assigned_ip)
+        })
+        .unwrap_or_else(|| "0.0.0.0".to_string());
+    let parsed_ip = ip
+        .parse()
+        .unwrap_or_else(|_| "0.0.0.0".parse().expect("valid"));
+
+    let tun_config = TunConfig {
+        ipv4: Some(ip),
+        // Derive the MTU from the negotiated MRU (was a fixed 1400).
+        mtu: Some(negotiator.negotiated_mtu()),
+        dns: negotiator
+            .dns_servers()
+            .into_iter()
+            .map(|o| Ipv4Addr::from(o).to_string())
+            .collect(),
+        domains: opts.domains.clone(),
+        routes: opts.routes.clone(),
+        default_gateway: opts.default_gateway,
+        // Full-tunnel mode pins packets for the server to the original gateway,
+        // which keeps the encrypted tunnel off the tunnel.
+        server_ip: server_ip.map(|ip| ip.to_string()),
+    };
+    Ok(TunnelUp {
+        magic: negotiator.magic(),
+        deframer,
+        tun_config,
+        ip: parsed_ip,
+    })
+}
+
+/// Open a new connection to the pinned server and resume the session on it.
+/// The server ends the old tunnel once this one is up.
+async fn resume_session(ticket: ResumeTicket) -> Result<Resumed, ResumeError> {
+    let attempt = async {
+        let mut transport = ticket
+            .factory
+            .connect()
+            .await
+            .map_err(|e| ResumeError::Failed(format!("connect: {e}")))?;
+        let up = tokio::time::timeout(
+            TUNNEL_DEADLINE,
+            open_tunnel(
+                transport.as_mut(),
+                &ticket.host,
+                &ticket.opts,
+                ticket.server_ip,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            ResumeError::Failed(format!(
+                "/myvpn and PPP took longer than {TUNNEL_DEADLINE:?}"
+            ))
+        })?
+        .map_err(|e| match e {
+            F5Error::TunnelUpgradeRejected(status) => ResumeError::Refused {
+                status,
+                idle: Duration::ZERO,
+            },
+            e => ResumeError::Failed(e.to_string()),
+        })?;
+        Ok(Resumed { transport, up })
+    };
+    tokio::time::timeout(RESUME_DEADLINE, attempt)
+        .await
+        .unwrap_or_else(|_| {
+            Err(ResumeError::Failed(format!(
+                "resume took longer than {RESUME_DEADLINE:?}"
+            )))
+        })
+}
+
+/// Whether a resumed tunnel can take over the host configuration in place:
+/// same address, DNS servers and routes.
+fn same_host_config(running: &TunConfig, resumed: &TunConfig) -> bool {
+    running.ipv4 == resumed.ipv4 && running.dns == resumed.dns && running.routes == resumed.routes
+}
+
+/// Time since boot, suspended time included.
+fn boottime() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec for the call to fill in.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+/// What happened on the tunnel connection.
+enum LinkEvent {
+    Received(usize),
+    Lost(&'static str),
+}
+
+/// Wait for data or a failure on `link`. Waits forever while no link exists.
+async fn next_link_event(link: &mut Option<Link>, buf: &mut [u8]) -> LinkEvent {
+    let Some(link) = link else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        read = link.reader.recv(buf) => match read {
+            Ok(0) => LinkEvent::Lost("server closed the connection"),
+            Ok(n) => LinkEvent::Received(n),
+            Err(_) => LinkEvent::Lost("receive failed"),
+        },
+        _ = link.sender.finished() => LinkEvent::Lost("send failed"),
+    }
+}
+
+/// Wait for the pending resume attempt. Waits forever while none is pending.
+async fn finish(attempt: &mut Option<Attempt>) -> Result<Resumed, ResumeError> {
+    let Some(pending) = attempt else {
+        return std::future::pending().await;
+    };
+    let result = pending.as_mut().await;
+    *attempt = None;
+    result
+}
+
+/// The data-plane pump: moves packets between the TUN device and the tunnel
+/// connection until a stop, and resumes the session over a new connection when
+/// the supervisor asks.
+///
+/// When the connection is lost, the TUN device and the host configuration stay
+/// in place and packets are dropped until a resume takes over. At most one
+/// resume attempt is in flight; requests that arrive meanwhile share its result.
+struct Pump<'a> {
+    tun: &'a mut dyn TunDevice,
+    channels: &'a mut SessionChannels,
+    ticket: Option<ResumeTicket>,
+    /// The host configuration in place.
+    config: TunConfig,
+    ip: IpAddr,
+    device: String,
+}
+
+impl Pump<'_> {
+    /// Run until a stop or until the TUN device closes.
+    async fn run(
+        &mut self,
+        link: &mut Option<Link>,
+        mut magic: u32,
+        mut deframer: F5Deframer,
+    ) -> crate::vpn::backend::DisconnectReason {
+        use crate::vpn::backend::DisconnectReason;
+        use crate::vpn::f5::http::debug_log;
+
+        let mut tun_buf = vec![0u8; 4096];
+        let mut net_buf = vec![0u8; 4096];
+        let debug = crate::vpn::f5::http::debug_enabled();
+        let (mut out_pkts, mut in_pkts) = (0u64, 0u64);
+        let mut attempt: Option<Attempt> = None;
+        let mut waiting: Vec<ResumeReply> = Vec::new();
+        let mut last_rx = boottime();
+
+        loop {
+            tokio::select! {
+                _ = self.channels.shutdown.notified() => return DisconnectReason::UserRequested,
+
+                r = self.tun.read_packet(&mut tun_buf) => match r {
                     Ok(0) | Err(_) => {
-                        debug_log!("[f5-data] tunnel ended: TUN device closed");
-                        return DisconnectReason::ServerClosed;
+                        debug_log!("[f5-data] session ended: TUN device closed");
+                        return DisconnectReason::LinkLost;
                     }
                     Ok(n) => {
                         out_pkts += 1;
                         if debug && out_pkts % DATA_LOG_EVERY == 0 {
                             debug_log!("[f5-data] throughput: out={out_pkts} in={in_pkts} pkts");
                         }
-                        let ppp_frame = wrap_ip_in_ppp(&tun_buf[..n]);
-                        if !link.queue(f5_encap(&ppp_frame)) {
-                            debug_log!("[f5-data] tunnel ended: transport send failed");
-                            return DisconnectReason::ServerClosed;
+                        let frame = f5_encap(&wrap_ip_in_ppp(&tun_buf[..n]));
+                        if let Some(current) = link.as_ref() {
+                            if !current.queue(frame) {
+                                self.lose(link, "send failed");
+                            }
                         }
                     }
-                }
-            }
+                },
 
-            // tunnel -> OS
-            r = link.reader.recv(&mut net_buf) => {
-                match r {
-                    Ok(0) | Err(_) => {
-                        // The server closed the tunnel TLS connection (or it
-                        // errored). This is the common "server dropped the
-                        // tunnel" case; log it so the reconnect cause is visible.
-                        debug_log!("[f5-data] tunnel ended: server closed the connection");
-                        return DisconnectReason::ServerClosed;
-                    }
-                    Ok(n) => {
-                        if let Ok(frames) = deframer.push(&net_buf[..n]) {
-                            for ppp in frames {
-                                if let Some(ip_packet) = ppp_payload_if_ip(&ppp) {
-                                    in_pkts += 1;
-                                    if debug && in_pkts % DATA_LOG_EVERY == 0 {
-                                        debug_log!(
-                                            "[f5-data] throughput: out={out_pkts} in={in_pkts} pkts"
-                                        );
-                                    }
-                                    let _ = tun.write_packet(ip_packet).await;
-                                } else if let Ok(pkt) =
-                                    crate::vpn::f5::ppp::parse_ppp_frame(&ppp)
-                                {
-                                    // The server's DPD: it sends LCP Echo-Requests
-                                    // and tears the tunnel down (~149 s) if we do
-                                    // not answer. Reply with an Echo-Reply carrying
-                                    // our magic, exactly like openconnect's
-                                    // `ECHOREQ -> ECHOREP, 4, &out_lcp_magic`.
-                                    if pkt.proto == crate::vpn::f5::ppp::PPP_LCP
-                                        && pkt.code == crate::vpn::f5::ppp::ECHOREQ
-                                    {
-                                        let reply = crate::vpn::f5::ppp::lcp_echo_reply(
-                                            pkt.id, magic, &[],
-                                        );
-                                        let wire = f5_encap(
-                                            &crate::vpn::f5::ppp::build_ncp_frame(&reply),
-                                        );
-                                        if debug {
-                                            debug_log!(
-                                                "[f5-data] keepalive: replied to server Echo-Request id={}",
-                                                pkt.id
-                                            );
-                                        }
-                                        if !link.queue(wire) {
-                                            debug_log!(
-                                                "[f5-data] tunnel ended: echo-reply send failed"
-                                            );
-                                            return DisconnectReason::ServerClosed;
-                                        }
-                                    }
+                event = next_link_event(link, &mut net_buf) => match event {
+                    LinkEvent::Lost(why) => self.lose(link, why),
+                    LinkEvent::Received(n) => {
+                        last_rx = boottime();
+                        let Ok(frames) = deframer.push(&net_buf[..n]) else {
+                            continue;
+                        };
+                        for ppp in frames {
+                            if let Some(ip_packet) = ppp_payload_if_ip(&ppp) {
+                                in_pkts += 1;
+                                if debug && in_pkts % DATA_LOG_EVERY == 0 {
+                                    debug_log!(
+                                        "[f5-data] throughput: out={out_pkts} in={in_pkts} pkts"
+                                    );
+                                }
+                                let _ = self.tun.write_packet(ip_packet).await;
+                            } else if let Some(reply) = echo_reply(&ppp, magic) {
+                                if debug {
+                                    debug_log!("[f5-data] keepalive: replied to server Echo-Request");
+                                }
+                                let sent = link.as_ref().map(|current| current.queue(reply));
+                                if sent == Some(false) {
+                                    self.lose(link, "send failed");
                                 }
                             }
                         }
+                    }
+                },
+
+                Some(reply) = self.channels.resumes.recv() => {
+                    match (&attempt, &self.ticket) {
+                        (Some(_), _) => waiting.push(reply),
+                        (None, Some(ticket)) => {
+                            attempt = Some(Box::pin(resume_session(ticket.clone())));
+                            waiting.push(reply);
+                        }
+                        (None, None) => {
+                            let _ = reply.send(Err(ResumeError::NoSession));
+                        }
+                    }
+                }
+
+                result = finish(&mut attempt) => {
+                    let outcome = match result {
+                        Ok(resumed) if same_host_config(&self.config, &resumed.up.tun_config) => {
+                            // Takeover: drop the old connection with no logout and no
+                            // LCP Terminate-Request, since either would end the session.
+                            *link = Some(Link::new(resumed.transport));
+                            magic = resumed.up.magic;
+                            deframer = resumed.up.deframer;
+                            last_rx = boottime();
+                            debug_log!("[f5-data] resumed the session on a new connection");
+                            let _ = self.channels.events.send(LifecycleEvent::Connected {
+                                ip: self.ip,
+                                device: self.device.clone(),
+                            });
+                            Ok(())
+                        }
+                        Ok(_) => Err(ResumeError::Mismatch),
+                        Err(ResumeError::Refused { status, .. }) => Err(ResumeError::Refused {
+                            status,
+                            idle: boottime().saturating_sub(last_rx),
+                        }),
+                        Err(e) => Err(e),
+                    };
+                    for reply in waiting.drain(..) {
+                        let _ = reply.send(outcome.clone());
                     }
                 }
             }
         }
     }
+
+    /// Forget a connection that can no longer carry the tunnel, and tell the
+    /// supervisor once.
+    fn lose(&mut self, link: &mut Option<Link>, why: &str) {
+        if link.take().is_some() {
+            crate::vpn::f5::http::debug_log!("[f5-data] tunnel connection lost: {why}");
+            let _ = self.channels.events.send(LifecycleEvent::HealthDegraded);
+        }
+    }
 }
 
-/// Wrap a raw IP packet in a PPP IP frame (`FF 03` + proto + payload). Selects
-/// IPv6 proto (0x57) when the first nibble is 6, else IPv4 (0x21), matching
-/// openconnect's `ppp.c` send path.
+/// The Echo-Reply for a server LCP Echo-Request, or `None` for any other frame.
+fn echo_reply(ppp: &[u8], magic: u32) -> Option<Vec<u8>> {
+    use crate::vpn::f5::ppp::{build_ncp_frame, lcp_echo_reply, parse_ppp_frame, ECHOREQ, PPP_LCP};
+    let pkt = parse_ppp_frame(ppp).ok()?;
+    (pkt.proto == PPP_LCP && pkt.code == ECHOREQ)
+        .then(|| f5_encap(&build_ncp_frame(&lcp_echo_reply(pkt.id, magic, &[]))))
+}
+
+/// The channels a session task shares with its [`NativeF5Backend`].
+struct SessionChannels {
+    events: UnboundedSender<LifecycleEvent>,
+    shared: Arc<Mutex<Shared>>,
+    shutdown: Arc<Notify>,
+    resumes: mpsc::Receiver<ResumeReply>,
+}
+
 fn wrap_ip_in_ppp(ip_packet: &[u8]) -> Vec<u8> {
     let proto: u16 = if ip_packet.first().map(|b| b >> 4) == Some(6) {
         0x0057
@@ -1142,21 +1385,22 @@ const LOGOUT_DEADLINE: Duration = Duration::from_secs(3);
 /// `factory`. A tunnel that dropped on its own keeps its session, so a later
 /// connection can resume it.
 async fn close_session(
-    link: Link,
-    factory: Option<Box<dyn TransportFactory>>,
+    link: Option<Link>,
+    factory: Option<Arc<dyn TransportFactory>>,
     host: &str,
     cookie_header: &str,
-    reason: &crate::vpn::backend::DisconnectReason,
+    logout: bool,
 ) {
-    let stop = reason.is_user_requested();
-    let terminate = stop.then(|| {
+    let terminate = logout.then(|| {
         f5_encap(&crate::vpn::f5::ppp::build_ncp_frame(
             &lcp_terminate_request(0xfe),
         ))
     });
-    link.close(terminate, CLOSE_DEADLINE).await;
+    if let Some(link) = link {
+        link.close(terminate, CLOSE_DEADLINE).await;
+    }
 
-    let Some(factory) = factory.filter(|_| stop) else {
+    let Some(factory) = factory.filter(|_| logout) else {
         return;
     };
     let logout = HttpRequest::get("/vdesk/hangup.php3?hangup_error=1", host)
@@ -1328,6 +1572,208 @@ mod tests {
     use super::*;
     use crate::vpn::f5::config::F5Options;
 
+    /// A backend logged in to an in-memory test server, and its parts.
+    #[cfg(feature = "test-actors")]
+    struct TestSession {
+        backend: NativeF5Backend,
+        events: UnboundedReceiver<LifecycleEvent>,
+        actor: Arc<crate::vpn::testkit::f5_server_actor::F5ServerActor>,
+        tun: crate::vpn::testkit::fake_tun::FakeTunHandle,
+    }
+
+    #[cfg(feature = "test-actors")]
+    impl TestSession {
+        async fn connect(script: crate::vpn::testkit::f5_server_actor::F5ServerScript) -> Self {
+            use crate::vpn::backend::Credentials;
+            use crate::vpn::testkit::f5_server_actor::{ActorFactory, F5ServerActor};
+            use crate::vpn::testkit::fake_tun::FakeTun;
+
+            let actor = Arc::new(F5ServerActor::new(script));
+            let (tun, tun_handle) = FakeTun::new();
+            let mut backend = NativeF5Backend::with_factory_and_parts(
+                Box::new(ActorFactory::new(Arc::clone(&actor))),
+                Box::new(tun),
+                Box::new(NoopDns),
+                "vpn.example.com",
+            );
+            let events = backend
+                .connect(Credentials::new("tester", "1234567890"))
+                .unwrap();
+            let mut session = Self {
+                backend,
+                events,
+                actor,
+                tun: tun_handle,
+            };
+            session
+                .next(|e| matches!(e, LifecycleEvent::Connected { .. }))
+                .await;
+            session
+        }
+
+        /// Wait for the first event that `wanted` accepts.
+        async fn next(&mut self, wanted: impl Fn(&LifecycleEvent) -> bool) -> LifecycleEvent {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = self.events.recv().await.expect("the session ended");
+                    if wanted(&event) {
+                        return event;
+                    }
+                }
+            })
+            .await
+            .expect("the event arrives")
+        }
+
+        /// Send a packet from the OS and wait for the server's echo of it.
+        async fn round_trip(&self) {
+            let mut packet = vec![0u8; 20];
+            packet[0] = 0x45;
+            packet[3] = 20;
+            let before = self.tun.packets_to_os().len();
+            self.tun.inject_from_os(packet);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while self.tun.packets_to_os().len() == before {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the echo arrives through the tunnel");
+        }
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn a_resume_takes_the_tunnel_over_in_place() {
+        use crate::vpn::testkit::f5_server_actor::F5ServerScript;
+
+        let mut session = TestSession::connect(F5ServerScript::default()).await;
+
+        session.backend.resume().await.unwrap();
+
+        assert_eq!(session.actor.upgrades(), 2, "one login tunnel, one resume");
+        session
+            .next(|e| matches!(e, LifecycleEvent::Connected { .. }))
+            .await;
+        session.round_trip().await;
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn a_lost_connection_keeps_the_tun_until_a_resume() {
+        use crate::vpn::testkit::f5_server_actor::{ActorFactory, F5ServerScript};
+
+        let mut session = TestSession::connect(F5ServerScript::default()).await;
+        // Another tunnel takes the session over, so the server ends this one.
+        let mut rival = ActorFactory::new(Arc::clone(&session.actor))
+            .connect()
+            .await
+            .unwrap();
+        rival
+            .send(b"GET /myvpn?sess=x HTTP/1.1\r\nHost: vpn.example.com\r\n\r\n")
+            .await
+            .unwrap();
+
+        session
+            .next(|e| matches!(e, LifecycleEvent::HealthDegraded))
+            .await;
+        session.backend.resume().await.unwrap();
+
+        assert_eq!(session.actor.upgrades(), 3);
+        session.round_trip().await;
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn requests_during_a_resume_share_one_attempt() {
+        use crate::vpn::testkit::f5_server_actor::F5ServerScript;
+
+        let session = TestSession::connect(F5ServerScript::default()).await;
+
+        let (first, second) = tokio::join!(session.backend.resume(), session.backend.resume());
+
+        assert_eq!((first, second), (Ok(()), Ok(())));
+        assert_eq!(session.actor.upgrades(), 2, "one resume connection");
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn a_refused_resume_reports_the_status() {
+        use crate::vpn::testkit::f5_server_actor::F5ServerScript;
+
+        let session = TestSession::connect(F5ServerScript::resume_refused(404)).await;
+
+        let refused = session.backend.resume().await;
+
+        assert!(
+            matches!(refused, Err(ResumeError::Refused { status: 404, .. })),
+            "{refused:?}"
+        );
+        session.round_trip().await;
+    }
+
+    #[test]
+    fn a_resumed_tunnel_matches_on_address_dns_and_routes() {
+        let running = TunConfig {
+            ipv4: Some("10.20.30.40".into()),
+            mtu: Some(1400),
+            dns: vec!["10.0.0.53".into()],
+            routes: vec!["10.0.0.0/8".into()],
+            ..Default::default()
+        };
+        let resumed = TunConfig {
+            mtu: Some(1300),
+            ..running.clone()
+        };
+        assert!(
+            same_host_config(&running, &resumed),
+            "the MTU does not count"
+        );
+
+        for differs in [
+            TunConfig {
+                ipv4: Some("10.20.30.41".into()),
+                ..running.clone()
+            },
+            TunConfig {
+                dns: vec!["10.0.0.54".into()],
+                ..running.clone()
+            },
+            TunConfig {
+                routes: vec![],
+                ..running.clone()
+            },
+        ] {
+            assert!(!same_host_config(&running, &differs), "{differs:?}");
+        }
+    }
+
+    /// Run the pump on `link` alone, with no resume support.
+    async fn pump_packets(
+        link: Link,
+        tun: &mut dyn TunDevice,
+        shutdown: &Arc<Notify>,
+        magic: u32,
+    ) -> crate::vpn::backend::DisconnectReason {
+        let (events, _events) = mpsc::unbounded_channel();
+        let (_requests, resumes) = mpsc::channel(1);
+        let mut channels = SessionChannels {
+            events,
+            shared: Arc::new(Mutex::new(Shared::default())),
+            shutdown: Arc::clone(shutdown),
+            resumes,
+        };
+        let mut pump = Pump {
+            tun,
+            channels: &mut channels,
+            ticket: None,
+            config: TunConfig::default(),
+            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            device: "tun0".to_string(),
+        };
+        pump.run(&mut Some(link), magic, F5Deframer::new()).await
+    }
+
     /// Opens in-memory connections and hands the server ends to the test.
     #[cfg(feature = "test-actors")]
     struct PeerFactory {
@@ -1417,10 +1863,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             stop.notify_one();
         });
-        let mut link = Link::new(Box::new(StuckTransport));
+        let link = Link::new(Box::new(StuckTransport));
         let started = tokio::time::Instant::now();
 
-        let reason = pump_packets(&mut link, &mut tun, &shutdown, 1, F5Deframer::new()).await;
+        let reason = pump_packets(link, &mut tun, &shutdown, 1).await;
 
         assert!(matches!(reason, DisconnectReason::UserRequested));
         assert_eq!(started.elapsed(), Duration::from_millis(100));
@@ -1441,7 +1887,6 @@ mod tests {
     #[cfg(feature = "test-actors")]
     #[tokio::test]
     async fn a_stop_logs_out_over_a_fresh_connection() {
-        use crate::vpn::backend::DisconnectReason;
         use crate::vpn::testkit::transport::MemoryTransport;
 
         let (tunnel, mut tunnel_peer) = MemoryTransport::pair();
@@ -1456,11 +1901,11 @@ mod tests {
         });
 
         close_session(
-            Link::new(Box::new(tunnel)),
-            Some(Box::new(factory)),
+            Some(Link::new(Box::new(tunnel))),
+            Some(Arc::new(factory)),
             "vpn.example.com",
             "MRHSession=abc",
-            &DisconnectReason::UserRequested,
+            true,
         )
         .await;
 
@@ -1488,19 +1933,18 @@ mod tests {
 
     #[cfg(feature = "test-actors")]
     #[tokio::test]
-    async fn a_dropped_tunnel_keeps_its_session() {
-        use crate::vpn::backend::DisconnectReason;
+    async fn an_abandoned_session_is_not_logged_out() {
         use crate::vpn::testkit::transport::MemoryTransport;
 
         let (tunnel, _tunnel_peer) = MemoryTransport::pair();
         let (factory, mut fresh) = PeerFactory::new();
 
         close_session(
-            Link::new(Box::new(tunnel)),
-            Some(Box::new(factory)),
+            Some(Link::new(Box::new(tunnel))),
+            Some(Arc::new(factory)),
             "vpn.example.com",
             "MRHSession=abc",
-            &DisconnectReason::ServerClosed,
+            false,
         )
         .await;
 
@@ -1510,8 +1954,6 @@ mod tests {
     #[cfg(feature = "test-actors")]
     #[tokio::test(start_paused = true)]
     async fn a_stop_on_a_dead_path_ends_within_its_deadlines() {
-        use crate::vpn::backend::DisconnectReason;
-
         let (factory, mut fresh) = PeerFactory::new();
         let _held = tokio::spawn(async move {
             let mut silent = Vec::new();
@@ -1522,11 +1964,11 @@ mod tests {
         let started = tokio::time::Instant::now();
 
         close_session(
-            Link::new(Box::new(StuckTransport)),
-            Some(Box::new(factory)),
+            Some(Link::new(Box::new(StuckTransport))),
+            Some(Arc::new(factory)),
             "vpn.example.com",
             "MRHSession=abc",
-            &DisconnectReason::UserRequested,
+            true,
         )
         .await;
 
@@ -1678,8 +2120,8 @@ mod tests {
         let magic = 0x0a0b0c0du32;
 
         let pump = tokio::spawn(async move {
-            let mut link = Link::new(Box::new(client));
-            pump_packets(&mut link, &mut tun, &shutdown, magic, F5Deframer::new()).await
+            let link = Link::new(Box::new(client));
+            pump_packets(link, &mut tun, &shutdown, magic).await
         });
 
         // Server sends an Echo-Request (id 42); the pump must answer.
@@ -1723,8 +2165,8 @@ mod tests {
         let wire = f5_encap(&wrap_ip_in_ppp(&ip_packet));
 
         let pump = tokio::spawn(async move {
-            let mut link = Link::new(Box::new(client));
-            pump_packets(&mut link, &mut tun, &shutdown, 1, F5Deframer::new()).await
+            let link = Link::new(Box::new(client));
+            pump_packets(link, &mut tun, &shutdown, 1).await
         });
 
         server.send(&wire[..6]).await.expect("send first part");
