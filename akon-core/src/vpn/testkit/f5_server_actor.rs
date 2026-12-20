@@ -29,6 +29,10 @@ pub struct F5ServerScript {
     pub accept_auth: bool,
     /// HTTP status returned for the `/myvpn` tunnel upgrade (200/201 = success).
     pub tunnel_status: u16,
+    /// HTTP status returned for every later `/myvpn` on the same session: a
+    /// resume. A successful resume takes the session over and ends the tunnel
+    /// that served it before.
+    pub resume_status: u16,
     /// IPv4 address assigned to the client (dotted), reported via header and
     /// offered in IPCP NAK.
     pub assigned_ip: [u8; 4],
@@ -49,6 +53,7 @@ impl Default for F5ServerScript {
         Self {
             accept_auth: true,
             tunnel_status: 200,
+            resume_status: 200,
             assigned_ip: [10, 20, 30, 40],
             dns: [8, 8, 8, 8],
             hdlc: false,
@@ -74,6 +79,15 @@ impl F5ServerScript {
         }
     }
 
+    /// A script that refuses every resume with the given status, as the server
+    /// does once the session has expired.
+    pub fn resume_refused(status: u16) -> Self {
+        Self {
+            resume_status: status,
+            ..Self::default()
+        }
+    }
+
     /// A script emulating real F5 frontend behavior (connection-close, initial
     /// redirect, intermediate cookies). Use with a listener-based harness.
     pub fn realistic() -> Self {
@@ -87,12 +101,25 @@ impl F5ServerScript {
 /// The fake F5 server actor.
 pub struct F5ServerActor {
     script: F5ServerScript,
+    /// How many `/myvpn` upgrades this session has answered.
+    upgrades: std::sync::atomic::AtomicU32,
+    /// Ends the tunnel that serves the session when a resume takes it over.
+    takeover: tokio::sync::Notify,
 }
 
 impl F5ServerActor {
     /// Create a server actor with the given script.
     pub fn new(script: F5ServerScript) -> Self {
-        Self { script }
+        Self {
+            script,
+            upgrades: std::sync::atomic::AtomicU32::new(0),
+            takeover: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// How many `/myvpn` upgrades this session has answered.
+    pub fn upgrades(&self) -> u32 {
+        self.upgrades.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Run the full server session over `transport` until the tunnel is up and
@@ -109,8 +136,7 @@ impl F5ServerActor {
             let (method, path) = request_line(&request);
 
             if path.starts_with("/myvpn") {
-                self.handle_tunnel_upgrade(transport).await;
-                if self.script.tunnel_status == 200 || self.script.tunnel_status == 201 {
+                if self.handle_tunnel_upgrade(transport).await {
                     break; // proceed to PPP
                 } else {
                     return; // rejected; no tunnel
@@ -155,8 +181,7 @@ impl F5ServerActor {
         let has_cookie = request_has_cookie(&request);
 
         if path.starts_with("/myvpn") {
-            self.handle_tunnel_upgrade(transport).await;
-            if self.script.tunnel_status == 200 || self.script.tunnel_status == 201 {
+            if self.handle_tunnel_upgrade(transport).await {
                 self.run_ppp_peer(transport).await;
             }
             return true; // session done
@@ -217,12 +242,25 @@ impl F5ServerActor {
         }
     }
 
-    async fn handle_tunnel_upgrade<T: Transport + ?Sized>(&self, transport: &mut T) {
+    /// Answer a `/myvpn` upgrade. Returns whether the tunnel opened. An opened
+    /// tunnel takes the session over from any tunnel that served it before.
+    async fn handle_tunnel_upgrade<T: Transport + ?Sized>(&self, transport: &mut T) -> bool {
+        let earlier = self
+            .upgrades
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let status = match earlier {
+            0 => self.script.tunnel_status,
+            _ => self.script.resume_status,
+        };
         let ip = self.script.assigned_ip;
         let ip_str = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
         let headers: [(&str, &str); 1] = [("X-VPN-client-IP", &ip_str)];
-        self.respond(transport, self.script.tunnel_status, &headers, b"")
-            .await;
+        self.respond(transport, status, &headers, b"").await;
+        let opened = status == 200 || status == 201;
+        if opened {
+            self.takeover.notify_waiters();
+        }
+        opened
     }
 
     /// PPP peer loop: read F5-encapsulated PPP frames, ACK LCP, NAK then ACK
@@ -231,11 +269,18 @@ impl F5ServerActor {
         let mut buf = [0u8; 4096];
         let mut naked_ipcp = false;
         let mut deframer = F5Deframer::new();
+        let takeover = self.takeover.notified();
+        tokio::pin!(takeover);
+        takeover.as_mut().enable();
 
         loop {
-            let n = match transport.recv(&mut buf).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => n,
+            let n = tokio::select! {
+                // A resume took the session over: this tunnel ends.
+                _ = &mut takeover => return,
+                read = transport.recv(&mut buf) => match read {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                },
             };
 
             let frames = match deframer.push(&buf[..n]) {
@@ -646,10 +691,87 @@ fn profile_xml() -> String {
         .to_string()
 }
 
+/// A [`TransportFactory`](crate::vpn::transport::TransportFactory) whose
+/// connections an [`F5ServerActor`] serves in memory, one request per
+/// connection, like a real F5 frontend. Resumes reach the same actor, so it
+/// can count them and take the session over.
+pub struct ActorFactory {
+    actor: std::sync::Arc<F5ServerActor>,
+}
+
+impl ActorFactory {
+    /// A factory for connections to `actor`.
+    pub fn new(actor: std::sync::Arc<F5ServerActor>) -> Self {
+        Self { actor }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::vpn::transport::TransportFactory for ActorFactory {
+    async fn connect(&self) -> std::io::Result<Box<dyn Transport>> {
+        let (client, mut server) = crate::vpn::testkit::transport::MemoryTransport::pair();
+        let actor = std::sync::Arc::clone(&self.actor);
+        tokio::spawn(async move {
+            actor.serve_one_connection(&mut server).await;
+        });
+        Ok(Box::new(client))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::vpn::testkit::transport::MemoryTransport;
+    use crate::vpn::transport::TransportFactory;
+
+    /// Open a connection, send `/myvpn` and return it with the status code.
+    async fn open_tunnel(factory: &ActorFactory) -> (Box<dyn Transport>, u16) {
+        let mut conn = factory.connect().await.unwrap();
+        conn.send(b"GET /myvpn?sess=abc&Z=0,0 HTTP/1.1\r\nHost: vpn.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        let mut buf = [0u8; 512];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = conn.recv(&mut buf).await.unwrap();
+            assert!(n > 0, "the server closed before answering");
+            head.extend_from_slice(&buf[..n]);
+        }
+        let status = String::from_utf8_lossy(&head)
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("a status code");
+        (conn, status)
+    }
+
+    #[tokio::test]
+    async fn a_resume_takes_the_session_over_and_ends_the_old_tunnel() {
+        let actor = std::sync::Arc::new(F5ServerActor::new(F5ServerScript::default()));
+        let factory = ActorFactory::new(std::sync::Arc::clone(&actor));
+
+        let (mut first, first_status) = open_tunnel(&factory).await;
+        let (_second, second_status) = open_tunnel(&factory).await;
+
+        assert_eq!((first_status, second_status), (200, 200));
+        assert_eq!(actor.upgrades(), 2);
+        let mut buf = [0u8; 64];
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), first.recv(&mut buf))
+            .await
+            .expect("the old tunnel ends");
+        assert_eq!(ended.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_expired_session_refuses_the_resume() {
+        let actor = std::sync::Arc::new(F5ServerActor::new(F5ServerScript::resume_refused(404)));
+        let factory = ActorFactory::new(actor);
+
+        let (_first, first_status) = open_tunnel(&factory).await;
+        let (_second, second_status) = open_tunnel(&factory).await;
+
+        assert_eq!((first_status, second_status), (200, 404));
+    }
 
     #[test]
     fn script_defaults_are_successful() {
