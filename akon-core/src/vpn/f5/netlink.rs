@@ -27,6 +27,13 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const NETLINK_ROUTE: libc::c_int = 0;
 
+/// How long a request waits for the kernel to answer. The kernel answers every
+/// request at once, so the deadline only matters if that ever stops being true.
+const REPLY_DEADLINE: libc::timeval = libc::timeval {
+    tv_sec: 1,
+    tv_usec: 0,
+};
+
 const NLMSG_ERROR: u16 = 0x2;
 const NLMSG_DONE: u16 = 0x3;
 
@@ -331,6 +338,20 @@ impl NetlinkSocket {
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
+
+        // SAFETY: REPLY_DEADLINE is a valid timeval for the lifetime of the call.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&REPLY_DEADLINE as *const libc::timeval).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(Self { fd, seq: 1 })
     }
 
@@ -398,7 +419,14 @@ impl NetlinkSocket {
             )
         };
         if rc < 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            return Err(match err.kind() {
+                io::ErrorKind::WouldBlock => io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the kernel did not answer the netlink request within 1 s",
+                ),
+                _ => err,
+            });
         }
         Ok(rc as usize)
     }
@@ -560,6 +588,18 @@ fn parse_default_route(msg: &[u8]) -> Option<(Ipv4Addr, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_without_an_answer_times_out() {
+        let sock = NetlinkSocket::open().unwrap();
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 64];
+
+        let err = sock.recv_raw(&mut buf).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
 
     #[test]
     fn alignment_helpers() {
