@@ -258,6 +258,10 @@ const KEYRING_DEADLINE: Duration = Duration::from_secs(30);
 /// answer within [`KEYRING_DEADLINE`].
 #[cfg(target_os = "linux")]
 async fn read_login_secrets(username: &str) -> Result<LoginSecrets, AkonError> {
+    #[cfg(feature = "test-actors")]
+    if let Some(secrets) = akon_core::testhooks::login_secrets() {
+        return Ok(secrets);
+    }
     let username = username.to_string();
     let read = tokio::task::spawn_blocking(move || LoginSecrets::from_keyring(&username));
     match tokio::time::timeout(KEYRING_DEADLINE, read).await {

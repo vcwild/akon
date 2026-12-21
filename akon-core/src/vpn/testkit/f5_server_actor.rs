@@ -46,6 +46,9 @@ pub struct F5ServerScript {
     /// the credential POST. Requires a *listener-based* harness (a real local
     /// TLS server) so the client can reconnect per request.
     pub realistic: bool,
+    /// How often the server sends an LCP Echo-Request on an open tunnel, as
+    /// a real F5 server polls every 30 s. `None` sends none.
+    pub poll_every: Option<std::time::Duration>,
 }
 
 impl Default for F5ServerScript {
@@ -58,6 +61,7 @@ impl Default for F5ServerScript {
             dns: [8, 8, 8, 8],
             hdlc: false,
             realistic: false,
+            poll_every: None,
         }
     }
 }
@@ -272,11 +276,24 @@ impl F5ServerActor {
         let takeover = self.takeover.notified();
         tokio::pin!(takeover);
         takeover.as_mut().enable();
+        let mut polls = self
+            .script
+            .poll_every
+            .map(|every| tokio::time::interval_at(tokio::time::Instant::now() + every, every));
+        let mut poll_id = 0u8;
 
         loop {
             let n = tokio::select! {
                 // A resume took the session over: this tunnel ends.
                 _ = &mut takeover => return,
+                _ = next_poll(&mut polls) => {
+                    poll_id = poll_id.wrapping_add(1);
+                    let poll = build_ncp_frame(&ppp::lcp_echo_request(poll_id, SERVER_MAGIC, &[]));
+                    if transport.send(&f5_encap(&poll)).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 read = transport.recv(&mut buf) => match read {
                     Ok(0) | Err(_) => return,
                     Ok(n) => n,
@@ -530,6 +547,19 @@ impl F5ServerActor {
 </object></favorite>",
             hdlc, self.script.dns[0], self.script.dns[1], self.script.dns[2], self.script.dns[3]
         )
+    }
+}
+
+/// The magic number the test server puts in its LCP Echo-Requests.
+const SERVER_MAGIC: u32 = 0x5e5e_f5f5;
+
+/// Wait for the next server poll, or forever when the server sends none.
+async fn next_poll(polls: &mut Option<tokio::time::Interval>) {
+    match polls {
+        Some(polls) => {
+            polls.tick().await;
+        }
+        None => std::future::pending().await,
     }
 }
 

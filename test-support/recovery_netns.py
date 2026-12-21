@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Run the real `akon vpn on` against the F5 test server, break the path, and
+measure how long user traffic stops.
+
+Run it as root of a fresh user, network and mount namespace, never on the host:
+
+    unshare -rnm --propagation private -- python3 -I recovery_netns.py \
+        --akon target/debug/akon --server target/debug/f5_test_server \
+        --scenario blackhole
+
+The server runs in a second network namespace behind a veth pair, so the host
+side has a real gateway, a default route and a pin route. akon must be built
+with `--features test-actors`, which lets it read its PIN, OTP secret and CA from
+the environment and leave DNS alone.
+
+Scenarios:
+  blackhole  user traffic flows; the router drops the tunnel connection.
+  silent     the tunnel is idle; the router drops the tunnel connection.
+  pin        user traffic flows; the pin route to the server disappears.
+  roam       user traffic flows; the host moves to a new address.
+
+The last line of output is one JSON object with the measurements.
+"""
+
+import argparse
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+SERVER_IP = "198.51.100.10"
+GATEWAY = "192.0.2.1"
+HOST_IP = "192.0.2.2"
+ROAM_IP = "192.0.2.3"
+TUN_IP = "10.20.30.40"
+PORT = 8443
+POLL_SECS = 6
+# Any address the full tunnel routes into the tun. The test server echoes it.
+ECHO_TARGET = ("203.0.113.7", 7777)
+PING_EVERY = 0.1
+
+
+def run(*args, ns=None, stdin=None):
+    """Run a command, in the server's network namespace when `ns` is a pid."""
+    cmd = (["nsenter", "-t", str(ns), "-n", "--"] if ns else []) + list(args)
+    done = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd)} failed: {done.stderr.strip()}")
+    return done.stdout
+
+
+def hide_host_buses():
+    """Keep akon and its children off the host's D-Bus and systemd sockets, so
+    nothing here can reach the host's DNS, keyring or desktop."""
+    for path in ("/run/dbus", "/run/systemd", "/run/user"):
+        if os.path.isdir(path):
+            run("mount", "-t", "tmpfs", "none", path)
+
+
+def wait_for(what, check, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        found = check()
+        if found:
+            return found
+        time.sleep(0.05)
+    raise RuntimeError(f"timed out after {timeout} s waiting for {what}")
+
+
+class Lines:
+    """Collect a process's output lines with the time each arrived."""
+
+    def __init__(self, name, stream):
+        self.name = name
+        self.lines = []
+        self.lock = threading.Lock()
+        threading.Thread(target=self._read, args=(stream,), daemon=True).start()
+
+    def _read(self, stream):
+        for line in stream:
+            with self.lock:
+                self.lines.append((time.monotonic(), line.rstrip("\n")))
+
+    def first(self, text, after=0.0):
+        with self.lock:
+            return next((t for t, line in self.lines if t > after and text in line), None)
+
+    def since(self, after):
+        with self.lock:
+            return [line for t, line in self.lines if t > after]
+
+
+class Pinger:
+    """Send a UDP datagram into the tunnel every 100 ms and record each echo."""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.settimeout(0.05)
+        self.replies = []
+        self.lock = threading.Lock()
+        self.sending = threading.Event()
+        threading.Thread(target=self._send, daemon=True).start()
+        threading.Thread(target=self._receive, daemon=True).start()
+
+    def _send(self):
+        seq = 0
+        while True:
+            self.sending.wait()
+            seq += 1
+            try:
+                self.sock.sendto(seq.to_bytes(8, "big"), ECHO_TARGET)
+            except OSError:
+                pass
+            time.sleep(PING_EVERY)
+
+    def _receive(self):
+        while True:
+            try:
+                self.sock.recvfrom(64)
+            except (socket.timeout, OSError):
+                continue
+            with self.lock:
+                self.replies.append(time.monotonic())
+
+    def replies_after(self, after):
+        with self.lock:
+            return [t for t in self.replies if t > after]
+
+    def longest_gap(self, start, end):
+        """The longest time without an echo between `start` and `end`."""
+        with self.lock:
+            times = [start] + [t for t in self.replies if start < t < end] + [end]
+        return max(b - a for a, b in zip(times, times[1:]))
+
+
+def tun_state():
+    """The tun's interface index and IPv4 address, or None when it is gone."""
+    for link in json.loads(run("ip", "-j", "-4", "addr", "show")):
+        if link["ifname"].startswith("tun"):
+            addrs = [a["local"] for a in link.get("addr_info", [])]
+            return (link["ifindex"], addrs[0] if addrs else None)
+    return None
+
+
+def tunnel_port():
+    """The local port of akon's established connection to the server."""
+    out = run("ss", "-Htn", "state", "established", f"( dport = :{PORT} )")
+    ports = [line.split()[2].rsplit(":", 1)[1] for line in out.splitlines() if line.strip()]
+    return int(ports[0]) if len(ports) == 1 else None
+
+
+def pin_route():
+    out = run("ip", "-4", "route", "show", f"{SERVER_IP}/32")
+    return out.strip() or None
+
+
+def start_server(server_bin, work):
+    cert = os.path.join(work, "server.pem")
+    env = dict(
+        os.environ,
+        AKON_F5_LISTEN=f"0.0.0.0:{PORT}",
+        AKON_F5_SAN=SERVER_IP,
+        AKON_F5_CERT_OUT=cert,
+        AKON_F5_ASSIGNED_IP=TUN_IP,
+        AKON_F5_POLL_SECS=str(POLL_SECS),
+    )
+    server = subprocess.Popen(
+        ["unshare", "-n", "--", server_bin],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    lines = Lines("server", server.stdout)
+    wait_for("the server's network namespace", lambda: os.readlink(
+        f"/proc/{server.pid}/ns/net") != os.readlink("/proc/self/ns/net"), 5)
+
+    run("ip", "link", "set", "lo", "up")
+    # akon is IPv4 only. Without this the kernel's IPv6 router solicitations on
+    # the tun go into the tunnel and wake the acknowledgement watch, so the
+    # silent scenario would never reach the silence watch.
+    for knob in ("all", "default"):
+        run("sysctl", "-qw", f"net.ipv6.conf.{knob}.disable_ipv6=1")
+    run("ip", "link", "add", "phy0", "type", "veth", "peer", "name", "srv0",
+        "netns", str(server.pid))
+    run("ip", "addr", "add", f"{HOST_IP}/24", "dev", "phy0")
+    run("ip", "link", "set", "phy0", "up")
+    run("ip", "route", "add", "default", "via", GATEWAY, "dev", "phy0")
+
+    ns = server.pid
+    run("ip", "link", "set", "lo", "up", ns=ns)
+    run("ip", "addr", "add", f"{GATEWAY}/24", "dev", "srv0", ns=ns)
+    run("ip", "addr", "add", f"{SERVER_IP}/32", "dev", "lo", ns=ns)
+    run("ip", "link", "set", "srv0", "up", ns=ns)
+
+    wait_for("the server certificate", lambda: os.path.exists(cert), 10)
+    return server, lines, cert
+
+
+def start_akon(akon_bin, work, cert):
+    config_dir = os.path.join(work, "config")
+    os.makedirs(config_dir)
+    with open(os.path.join(config_dir, "config.toml"), "w") as f:
+        f.write(f'[vpn]\nserver = "{SERVER_IP}:{PORT}"\nusername = "tester"\nprotocol = "f5"\n')
+    env = dict(
+        PATH=os.environ.get("PATH", "/usr/bin:/bin"),
+        HOME=work,
+        XDG_DATA_HOME=os.path.join(work, "data"),
+        AKON_CONFIG_DIR=config_dir,
+        AKON_STATE_FILE=os.path.join(work, "state.json"),
+        AKON_TEST_CA_FILE=cert,
+        AKON_TEST_NO_DNS="1",
+        AKON_TEST_PIN="1234",
+        AKON_TEST_OTP_SECRET="JBSWY3DPEHPK3PXP",
+        RUST_LOG="info",
+    )
+    akon = subprocess.Popen(
+        [akon_bin, "vpn", "on", "--foreground"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return akon, Lines("akon", akon.stdout)
+
+
+def drop_connection(ns, port):
+    """Make the router drop the connection that uses local `port`, both ways."""
+    rules = (
+        "table inet fault {\n"
+        f"  chain input {{ type filter hook input priority 0; tcp sport {port} drop; }}\n"
+        f"  chain output {{ type filter hook output priority 0; tcp dport {port} drop; }}\n"
+        "}\n"
+    )
+    run("nft", "-f", "-", ns=ns, stdin=rules)
+
+
+def scenario_blackhole(ctx):
+    drop_connection(ctx["server_ns"], ctx["port"])
+
+
+def scenario_pin(ctx):
+    run("ip", "route", "del", f"{SERVER_IP}/32")
+
+
+def scenario_roam(ctx):
+    run("ip", "addr", "del", f"{HOST_IP}/24", "dev", "phy0")
+    run("ip", "addr", "add", f"{ROAM_IP}/24", "dev", "phy0")
+    run("ip", "route", "replace", "default", "via", GATEWAY, "dev", "phy0")
+
+
+BUSY = {"blackhole": scenario_blackhole, "pin": scenario_pin, "roam": scenario_roam}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--akon", required=True)
+    parser.add_argument("--server", required=True)
+    parser.add_argument("--scenario", required=True, choices=sorted(BUSY) + ["silent"])
+    args = parser.parse_args()
+
+    # A fresh network namespace has one link, lo, and a user namespace from
+    # `unshare -r` maps root to one outside uid.
+    with open("/proc/self/uid_map") as f:
+        init_user_ns = f.read().split() == ["0", "0", "4294967295"]
+    links = [link["ifname"] for link in json.loads(run("ip", "-j", "link", "show"))]
+    if init_user_ns or links != ["lo"]:
+        sys.exit("refusing to run outside a fresh namespace; use unshare -rnm")
+
+    hide_host_buses()
+    work = tempfile.mkdtemp(prefix="akon-netns-")
+    server, server_lines, cert = start_server(args.server, work)
+    akon = None
+    result = {"scenario": args.scenario}
+    try:
+        started = time.monotonic()
+        akon, akon_lines = start_akon(args.akon, work, cert)
+        pinger = Pinger()
+        pinger.sending.set()
+        wait_for("echoes through the tunnel", lambda: len(pinger.replies_after(started)) >= 5, 20)
+        result["connect_ms"] = round((pinger.replies_after(started)[0] - started) * 1000)
+
+        before = tun_state()
+        port = wait_for("one tunnel connection", tunnel_port, 5)
+        ctx = {"server_ns": server.pid, "port": port}
+        result["pin_before"] = pin_route()
+
+        if args.scenario == "silent":
+            # Let akon learn the server's poll interval from two polls, then
+            # go quiet so only the silence watch can notice the dead path.
+            pinger.sending.clear()
+            time.sleep(2 * POLL_SECS + 2)
+            fault_at = time.monotonic()
+            drop_connection(ctx["server_ns"], port)
+            resumed = wait_for("a resume", lambda: akon_lines.first("resumed the session", fault_at), 40)
+            result["detect_ms"] = round((resumed - fault_at) * 1000)
+            again = time.monotonic()
+            pinger.sending.set()
+            wait_for("echoes after the resume", lambda: pinger.replies_after(again), 5)
+            result["first_echo_ms"] = round((pinger.replies_after(again)[0] - again) * 1000)
+        else:
+            time.sleep(1)
+            fault_at = time.monotonic()
+            BUSY[args.scenario](ctx)
+            wait_for("echoes after the fault", lambda: len(pinger.replies_after(fault_at + 0.5)) >= 5, 30)
+            time.sleep(2)
+            result["outage_ms"] = round(pinger.longest_gap(fault_at - 0.5, time.monotonic()) * 1000)
+            resumed = akon_lines.first("resumed the session", fault_at)
+            result["resume_ms"] = round((resumed - fault_at) * 1000) if resumed else None
+
+        after = tun_state()
+        result["same_tunnel"] = before is not None and before == after
+        result["tunnel"] = {"before": before, "after": after}
+        result["pin_after"] = pin_route()
+        result["connections"] = sum("TLS session from" in line for line in server_lines.since(started))
+        result["akon_after_fault"] = akon_lines.since(fault_at)
+        result["ok"] = True
+    except Exception as e:  # report everything we have
+        result["ok"] = False
+        result["error"] = str(e)
+        if akon is not None:
+            result["akon_log"] = akon_lines.since(0)[-60:]
+        result["server_log"] = server_lines.since(0)[-20:]
+    finally:
+        if akon is not None:
+            akon.send_signal(signal.SIGTERM)
+            try:
+                akon.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                akon.kill()
+        server.kill()
+        server.wait()
+    print(json.dumps(result))
+    sys.exit(0 if result["ok"] else 1)
+
+
+if __name__ == "__main__":
+    main()

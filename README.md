@@ -326,6 +326,16 @@ test `native_f5_real_tun_tests` (`sudo -E AKON_RUN_TUN_TESTS=1 cargo test
 -p akon-core --features test-actors --test native_f5_real_tun_tests`), so the
 production run only adds the live appliance.
 
+The gated test `recovery_netns_tests` runs the real `akon vpn on` against the F5
+test server in a private network namespace, with no root. It drops the tunnel
+connection under traffic and while idle, deletes the server route, and moves the
+host to a new address. Each time, traffic must flow again within 5 s on the same
+tun. It needs `ip`, `nft`, `nsenter`, `ss` and `python3`:
+
+```bash
+AKON_RUN_TUN_TESTS=1 cargo test --workspace --features test-actors --test recovery_netns_tests
+```
+
 ### Automatic Reconnection
 
 akon notices a dead tunnel connection and resumes the session, so most drops need no new login. It treats the connection as dead when the server closes it, when sent data waits 3 s for an acknowledgement, or when nothing arrives for twice the server's poll interval plus 5 s, which is 65 s for a 30 s poll. It sends no extra traffic to the server to find out.

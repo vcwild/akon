@@ -56,6 +56,10 @@ post_install_script = "rpm/post-install.sh"
 pre_uninstall_script = "rpm/pre-uninstall.sh"
 post_uninstall_script = "rpm/post-uninstall.sh"
 
+[features]
+# Test-only hooks for the end-to-end namespace tests. Release builds leave it off.
+test-actors = ["akon-core/test-actors"]
+
 [[bin]]
 name = "akon"
 path = "src/main.rs"

@@ -197,11 +197,14 @@ impl NativeF5Backend {
         let tun = LinuxTun::open("")
             .map_err(|e| BackendError::StartFailed(format!("open TUN device: {e}")))?;
 
-        let dns = crate::vpn::f5::dns::SystemDnsApplier::detect().await;
-
         Ok(
-            Self::with_factory_and_parts(Box::new(factory), Box::new(tun), Box::new(dns), host)
-                .pinned_to(addr),
+            Self::with_factory_and_parts(
+                Box::new(factory),
+                Box::new(tun),
+                system_dns().await,
+                host,
+            )
+            .pinned_to(addr),
         )
     }
 
@@ -272,6 +275,17 @@ impl NativeF5Backend {
 /// Resolve the configured server once and check that it answers TLS, so
 /// `vpn on` fails fast on a bad name or an unreachable server. Every later
 /// connection of the session goes to the same address, with no name lookup.
+/// The DNS applier for this host. A `test-actors` build leaves DNS alone when
+/// `AKON_TEST_NO_DNS=1`.
+#[cfg(target_os = "linux")]
+async fn system_dns() -> Box<dyn DnsApplier> {
+    #[cfg(feature = "test-actors")]
+    if crate::testhooks::no_dns() {
+        return Box::new(NoopDns);
+    }
+    Box::new(crate::vpn::f5::dns::SystemDnsApplier::detect().await)
+}
+
 async fn pin_server(
     server: &str,
 ) -> Result<

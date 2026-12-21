@@ -9,6 +9,8 @@ pub mod types;
 pub mod auth;
 pub mod config;
 pub mod logging;
+#[cfg(feature = "test-actors")]
+pub mod testhooks;
 pub mod vpn;
 
 /// Initialize logging infrastructure

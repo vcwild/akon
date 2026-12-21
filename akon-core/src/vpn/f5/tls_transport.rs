@@ -199,6 +199,8 @@ pub fn client_config(roots: RootCertStore) -> ClientConfig {
 fn webpki_roots_store() -> RootCertStore {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[cfg(feature = "test-actors")]
+    crate::testhooks::extra_roots(&mut roots);
     roots
 }
 
