@@ -140,6 +140,7 @@ async fn run_vpn_on_native(
 ) -> Result<(), AkonError> {
     let mut stop = StopSignal::new()?;
     let _lock = take_charge(state_path).await?;
+    clean_up_after_crash(state_path);
     let secrets = tokio::select! {
         _ = stop.recv() => return Err(stopped_while_connecting()),
         secrets = read_login_secrets(&config.username) => secrets?,
@@ -182,6 +183,28 @@ async fn run_vpn_on_native(
             );
             Err(e)
         }
+    }
+}
+
+/// Undo what an akon that died left on the host: its pin route, `rp_filter` and
+/// DNS. Without this the new session would record them as the host's own
+/// settings. Call it with the supervisor lock held, so that no other akon owns
+/// them.
+#[cfg(target_os = "linux")]
+fn clean_up_after_crash(state_path: &std::path::Path) {
+    let state = match read_recorded_state(state_path) {
+        Ok(Some(state)) => state,
+        Ok(None) => return,
+        Err(e) => {
+            warn!("cannot read what the last akon left behind: {e}");
+            return;
+        }
+    };
+    // An akon from before the lock can still run.
+    let pid = state.get("pid").and_then(|pid| pid.as_u64());
+    if !pid.is_some_and(crate::cli::supervision::is_akon) {
+        info!("the last akon died; undoing its host changes");
+        undo_recorded_session(Some(&state), state_path);
     }
 }
 
@@ -990,12 +1013,6 @@ pub async fn run_vpn_on(force: bool, foreground: bool) -> Result<(), AkonError> 
                         "[WARN]".bright_yellow(),
                         "Cleaning up stale connection...".dimmed()
                     );
-                    // That akon died without undoing its host changes.
-                    let left_behind = RecordedSession {
-                        supervisor: None,
-                        state: Some(state),
-                    };
-                    stop_recorded_session(&left_behind, &state_path).await;
                 }
                 (Some(_), true) => {
                     info!("Force flag set, disconnecting existing connection and resetting");
@@ -1247,7 +1264,6 @@ async fn stop_recorded_session(
     session: &RecordedSession,
     state_path: &std::path::Path,
 ) -> Option<akon_core::vpn::f5::TeardownReport> {
-    use akon_core::vpn::f5::teardown::{teardown_host, HostTeardownPlan};
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
 
@@ -1288,12 +1304,21 @@ async fn stop_recorded_session(
         }
     };
 
-    // 2) Replay the persisted teardown plan to reconcile the host. This is the
-    //    authoritative cleanup and is idempotent / safe even if step 1 already
-    //    reverted some of it, or the supervisor was killed long ago.
-    let plan: HostTeardownPlan = session
-        .state
-        .as_ref()
+    // 2) Undo the host changes.
+    undo_recorded_session(session.state.as_ref(), state_path)
+}
+
+/// Replay the teardown plan in `state` and remove the state file. This is the
+/// authoritative cleanup. It is safe to run when the supervisor already undid
+/// some of it, or was killed long ago.
+#[cfg(target_os = "linux")]
+fn undo_recorded_session(
+    state: Option<&serde_json::Value>,
+    state_path: &std::path::Path,
+) -> Option<akon_core::vpn::f5::TeardownReport> {
+    use akon_core::vpn::f5::teardown::{teardown_host, HostTeardownPlan};
+
+    let plan: HostTeardownPlan = state
         .and_then(|state| state.get("teardown_plan"))
         .and_then(|p| serde_json::from_value(p.clone()).ok())
         .unwrap_or_default();
@@ -1902,6 +1927,17 @@ mod session_tests {
 
         assert!(report.is_none(), "no plan was recorded");
         assert!(find_session(&state_path).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_new_akon_takes_over_the_record_of_a_dead_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        fs::write(&state_path, r#"{"pid":1}"#).unwrap();
+
+        clean_up_after_crash(&state_path);
+
+        assert!(!state_path.exists());
     }
 
     #[tokio::test]

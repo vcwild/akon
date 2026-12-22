@@ -16,7 +16,8 @@ CONSTANTS
     On,             \* the `vpn on` commands, as numbers from 1
     TakesLock,      \* a supervisor holds the lock from before its login
     OffReadsLock,   \* `vpn off` also stops the lock's holder
-    OffHoldsLock    \* `vpn off` holds the lock while it cleans up
+    OffHoldsLock,   \* `vpn off` holds the lock while it cleans up
+    OnCleansUp      \* a new supervisor undoes what a dead one left behind
 
 VARIABLES
     pc,         \* what each `vpn on` does
@@ -31,10 +32,10 @@ VARIABLES
 OFF == 1000
 vars == <<pc, asked, state, lock, host, off, target, before>>
 
-Busy == {"connecting", "running"}
+Busy == {"cleaning", "connecting", "running"}
 
 TypeOK ==
-    /\ pc \in [On -> {"idle", "checked", "connecting", "running", "gone"}]
+    /\ pc \in [On -> {"idle", "checked", "cleaning", "connecting", "running", "gone"}]
     /\ off \in {"idle", "stopping", "cleaning", "forgetting", "done"}
     /\ state \in On \cup {0}
     /\ lock \in On \cup {0, OFF}
@@ -46,22 +47,30 @@ Init ==
 
 Alive(p) == p # 0 /\ pc[p] \in Busy \cup {"checked"}
 
-\* run_vpn_on: a live supervisor in the state file ends the command, and a dead
-\* one's file is removed.
+\* run_vpn_on: a live supervisor in the state file ends the command.
 OnReadsState(p) ==
     /\ pc[p] = "idle"
     /\ pc' = [pc EXCEPT ![p] = IF Alive(state) THEN "gone" ELSE "checked"]
-    /\ state' = IF Alive(state) THEN state ELSE 0
-    /\ UNCHANGED <<asked, lock, host, off, target, before>>
+    /\ UNCHANGED <<asked, state, lock, host, off, target, before>>
 
 OnTakesLock(p) ==
     /\ pc[p] = "checked"
     /\ IF ~TakesLock
-         THEN pc' = [pc EXCEPT ![p] = "connecting"] /\ UNCHANGED lock
+         THEN pc' = [pc EXCEPT ![p] = "cleaning"] /\ UNCHANGED lock
          ELSE IF lock = 0
-           THEN pc' = [pc EXCEPT ![p] = "connecting"] /\ lock' = p
+           THEN pc' = [pc EXCEPT ![p] = "cleaning"] /\ lock' = p
            ELSE pc' = [pc EXCEPT ![p] = "gone"] /\ UNCHANGED lock
     /\ UNCHANGED <<asked, state, host, off, target, before>>
+
+\* clean_up_after_crash: the plan in the state file, when its akon is dead. A
+\* stop that comes now waits for the next step.
+OnUndoesCrash(p) ==
+    /\ pc[p] = "cleaning"
+    /\ pc' = [pc EXCEPT ![p] = "connecting"]
+    /\ IF Alive(state) THEN UNCHANGED <<host, state>>
+       ELSE /\ host' = IF OnCleansUp THEN host \ {state} ELSE host
+            /\ state' = 0
+    /\ UNCHANGED <<asked, lock, off, target, before>>
 
 \* native_connect_once: the tun and the routes, then the state file.
 OnConnects(p) ==
@@ -73,7 +82,7 @@ OnConnects(p) ==
 \* The supervisor stops, on SIGTERM or because recovery gave up. It undoes its
 \* host changes, removes the state file and exits, which frees the lock.
 OnStops(p) ==
-    /\ pc[p] \in Busy
+    /\ pc[p] \in {"connecting", "running"}
     /\ pc' = [pc EXCEPT ![p] = "gone"]
     /\ host' = host \ {p}
     /\ state' = IF pc[p] = "running" THEN 0 ELSE state
@@ -119,6 +128,7 @@ OffForgetsSession ==
 Next ==
     \/ \E p \in On : OnReadsState(p)
     \/ \E p \in On : OnTakesLock(p)
+    \/ \E p \in On : OnUndoesCrash(p)
     \/ \E p \in On : OnConnects(p)
     \/ \E p \in On : OnStops(p)
     \/ \E p \in On : OnDies(p)
@@ -139,4 +149,8 @@ OffEndsTheSession == off = "done" => \A p \in before : pc[p] \notin Busy
 
 \* Each running supervisor keeps its host changes and its state file.
 RunningIsComplete == \A p \in On : pc[p] = "running" => p \in host /\ state = p
+
+\* A new session finds the host as it was before akon. Otherwise it records what
+\* a dead akon changed as the host's own settings, and they never come back.
+NothingLeftBehind == \A p \in On : pc[p] = "running" => host = {p}
 =============================================================================
