@@ -17,7 +17,7 @@ pub struct HttpResponse {
     pub status: u16,
     /// Header (name, value) pairs, in order; names lowercased.
     pub headers: Vec<(String, String)>,
-    /// Response body bytes (exactly Content-Length when present).
+    /// Response body bytes, with any chunked coding removed.
     pub body: Vec<u8>,
     /// Bytes read from the transport that lie **beyond** this response's body.
     ///
@@ -163,10 +163,9 @@ pub const USER_AGENT: &str = "AnyConnect-compatible OpenConnect VPN Agent v9.12"
 
 /// Send an HTTP request over the transport and read the full response.
 ///
-/// Supports `Content-Length`-delimited bodies (sufficient for the F5 exchange).
-/// The response parsing stops once the declared body is read, leaving any
-/// trailing bytes (e.g. the start of the PPP stream after `/myvpn`) buffered in
-/// the returned [`HttpResponse::body`] only up to Content-Length.
+/// The body ends at its `Content-Length`, at its last chunk, or when the server
+/// closes the connection. Bytes after it (e.g. the start of the PPP stream after
+/// `/myvpn`) are in [`HttpResponse::leftover`].
 pub async fn send_request<T: Transport + ?Sized>(
     transport: &mut T,
     request: &HttpRequest<'_>,
@@ -298,7 +297,7 @@ pub async fn read_response<T: Transport + ?Sized>(
     let header_block = String::from_utf8_lossy(&acc[..header_end]).to_string();
     let (version, status, headers) = parse_head(&header_block)?;
 
-    // Determine body length.
+    // Determine body length. The chunked coding carries its own, which wins.
     let content_length = headers
         .iter()
         .find(|(k, _)| k == "content-length")
@@ -319,47 +318,49 @@ pub async fn read_response<T: Transport + ?Sized>(
         .iter()
         .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
 
-    let body_start = header_end + 4;
-    let mut body: Vec<u8> = acc[body_start..].to_vec();
+    // The upgrade response of `/myvpn` has no body: PPP follows its head.
+    let is_upgrade = headers
+        .iter()
+        .any(|(k, _)| matches!(k.as_str(), "x-vpn-client-ip" | "x-vpn-client-ipv6"));
 
-    if let Some(len) = content_length {
-        if len > MAX_BODY {
-            return Err(too_large(MAX_BODY));
+    let body_start = header_end + 4;
+    let mut body = acc.split_off(body_start);
+
+    // Bytes past the body belong to the next protocol phase. Never discard
+    // them: on a real TLS stream they carry the first PPP frame.
+    let mut leftover = Vec::new();
+    match content_length {
+        Some(len) if !is_chunked => {
+            if len > MAX_BODY {
+                return Err(too_large(MAX_BODY));
+            }
+            while body.len() < len {
+                read_more(transport, &mut body, MAX_BODY).await?;
+            }
+            leftover = body.split_off(len);
         }
-        while body.len() < len {
-            read_more(transport, &mut body, MAX_BODY).await?;
-        }
-    } else if !is_chunked && body_carrying_status(status) {
+        _ if is_upgrade || !body_carrying_status(status) => leftover = std::mem::take(&mut body),
+        _ if is_chunked => (body, leftover) = read_chunks(transport, body).await?,
         // No Content-Length and not chunked: the body runs until the server
         // closes the connection (common for HTTP/1.0-style F5 login pages). Read
         // to EOF and treat the close as the end of the body, not an error.
-        let mut chunk = [0u8; 4096];
-        loop {
-            if body.len() > MAX_BODY {
-                return Err(too_large(MAX_BODY));
-            }
-            match transport.recv(&mut chunk).await {
-                Ok(0) => {
-                    wants_close = true;
-                    break;
+        _ => {
+            let mut chunk = [0u8; 4096];
+            loop {
+                if body.len() > MAX_BODY {
+                    return Err(too_large(MAX_BODY));
                 }
-                Ok(n) => body.extend_from_slice(&chunk[..n]),
-                // An unexpected TLS EOF here just means the body ended at close.
-                Err(_) => {
-                    wants_close = true;
-                    break;
+                match transport.recv(&mut chunk).await {
+                    Ok(n) if n > 0 => body.extend_from_slice(&chunk[..n]),
+                    // The close, or an unexpected TLS EOF: the body ended.
+                    _ => {
+                        wants_close = true;
+                        break;
+                    }
                 }
             }
         }
     }
-
-    // Split the accumulated post-header bytes into the body (Content-Length) and
-    // any leftover bytes belonging to the next protocol phase. Never discard the
-    // leftover — on a real TLS stream it carries the first PPP frame.
-    let leftover = match content_length {
-        Some(len) if body.len() > len => body.split_off(len),
-        _ => Vec::new(),
-    };
 
     Ok(HttpResponse {
         status,
@@ -370,9 +371,66 @@ pub async fn read_response<T: Transport + ?Sized>(
     })
 }
 
-/// Whether a status code is allowed to carry a message body (used to decide
-/// whether to read-to-EOF when no Content-Length is present). 1xx/204/304 never
-/// carry a body.
+/// Read a body in the chunked transfer coding (RFC 9112 section 7.1). `pending`
+/// holds what already arrived after the head. Returns the decoded body and the
+/// bytes after it.
+async fn read_chunks<T: Transport + ?Sized>(
+    transport: &mut T,
+    mut pending: Vec<u8>,
+) -> Result<(Vec<u8>, Vec<u8>), F5Error> {
+    let bad = |what: &str| F5Error::MalformedHttp(format!("bad chunked body: {what}"));
+    let mut body = Vec::new();
+    loop {
+        // The chunk size in hex, then an optional extension after `;`.
+        let line_end = read_line(transport, &mut pending, 0).await?;
+        let line = String::from_utf8_lossy(&pending[..line_end]);
+        let size = line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size, 16).map_err(|_| bad("chunk size"))?;
+        let start = line_end + 2;
+        if size == 0 {
+            // Trailer fields, up to an empty line.
+            let mut at = start;
+            loop {
+                let line_end = read_line(transport, &mut pending, at).await?;
+                let empty = line_end == at;
+                at = line_end + 2;
+                if empty {
+                    return Ok((body, pending.split_off(at)));
+                }
+            }
+        }
+        if size > MAX_BODY - body.len() {
+            return Err(too_large(MAX_BODY));
+        }
+        let end = start + size;
+        while pending.len() < end + 2 {
+            read_more(transport, &mut pending, end + 2).await?;
+        }
+        if &pending[end..end + 2] != b"\r\n" {
+            return Err(bad("no line break after a chunk"));
+        }
+        body.extend_from_slice(&pending[start..end]);
+        pending.drain(..end + 2);
+    }
+}
+
+/// Read until `buf` holds a whole line from `start` on. Returns the position of
+/// its line break.
+async fn read_line<T: Transport + ?Sized>(
+    transport: &mut T,
+    buf: &mut Vec<u8>,
+    start: usize,
+) -> Result<usize, F5Error> {
+    loop {
+        if let Some(at) = find_subslice(&buf[start..], b"\r\n") {
+            return Ok(start + at);
+        }
+        read_more(transport, buf, MAX_HEAD).await?;
+    }
+}
+
+/// Whether a status code is allowed to carry a message body. 1xx/204/304 never
+/// carry one.
 fn body_carrying_status(status: u16) -> bool {
     !(matches!(status, 204 | 304) || (100..200).contains(&status))
 }
@@ -477,6 +535,42 @@ mod tests {
         assert_eq!(cookies.len(), 2);
         assert!(cookies[0].contains("MRHSession=abc"));
         assert!(cookies[1].contains("F5_ST="));
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_is_joined_when_it_arrives_after_the_head() {
+        let (mut client, mut server) = MemoryTransport::pair();
+        server
+            .send(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await
+            .unwrap();
+        let reading = tokio::spawn(async move { read_response(&mut client).await });
+        tokio::task::yield_now().await;
+        server
+            .send(b"6\r\n<LAN0>\r\n7;x=y\r\n</LAN0>\r\n0\r\n\r\nHTTP/1.1")
+            .await
+            .unwrap();
+
+        let response = reading.await.unwrap().unwrap();
+
+        assert_eq!(response.body, b"<LAN0></LAN0>");
+        assert_eq!(response.leftover, b"HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_without_a_length_leaves_the_ppp_bytes_over() {
+        let (mut client, mut server) = MemoryTransport::pair();
+        server
+            .send(b"HTTP/1.1 200 OK\r\nX-VPN-client-IP: 10.0.0.7\r\n\r\n\xf5\x00")
+            .await
+            .unwrap();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_response(&mut client),
+        );
+        let response = read.await.expect("no wait for a body").unwrap();
+        assert_eq!(response.body, b"");
+        assert_eq!(response.leftover, b"\xf5\x00");
     }
 
     #[tokio::test]
