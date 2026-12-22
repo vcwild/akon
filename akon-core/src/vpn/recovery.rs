@@ -178,6 +178,14 @@ impl Ladder {
         self.resume_now = true;
     }
 
+    /// The host slept for `slept`, which [`Instant`] does not count. The gaps are
+    /// about real time, at the server and for a TOTP code, so they count it.
+    pub fn slept(&mut self, slept: Duration) {
+        for at in std::iter::once(&mut self.last_login).chain(&mut self.last_resume) {
+            *at = at.checked_sub(slept).unwrap_or(*at);
+        }
+    }
+
     /// The user asked for an attempt now: the next resume skips its gap, and
     /// the gap before a login drops back to its minimum.
     pub fn hurry(&mut self) {
@@ -376,6 +384,22 @@ mod tests {
 
         assert_eq!(after_a_login_at(S(899)), Step::Wait(S(140)));
         assert_eq!(after_a_login_at(S(900)), Step::Wait(S(70)));
+    }
+
+    #[test]
+    fn a_sleep_counts_toward_every_gap() {
+        let t0 = Instant::now();
+        let mut ladder = Ladder::new(t0);
+        // Three short days at the desk, each with a login: the gap is 280 s.
+        ladder.needs_login();
+        for _ in 0..3 {
+            ladder.started(Rung::Login, t0);
+        }
+        assert_eq!(ladder.next(t0 + S(60), 0.0), Step::Wait(S(220)));
+
+        ladder.slept(S(2 * 3600));
+
+        assert_eq!(ladder.next(t0 + S(60), 0.0), Step::Attempt(Rung::Login));
     }
 
     #[test]
