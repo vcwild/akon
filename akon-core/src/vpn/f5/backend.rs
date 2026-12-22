@@ -1344,6 +1344,9 @@ impl Pump<'_> {
                                     }
                                     None => {}
                                 }
+                            } else if let Some(ack) = terminate_ack(&ppp) {
+                                self.end(link, &mut liveness, ack);
+                                break;
                             }
                         }
                     }
@@ -1431,6 +1434,22 @@ impl Pump<'_> {
         }
     }
 
+    /// Obey the server's Terminate-Request: answer it, close the connection and
+    /// tell the supervisor. The server carries nothing more on this connection
+    /// and leaves it open.
+    ///
+    /// The server sends one 30 s after a resume took over a tunnel that it still
+    /// held, as after a roam. A resume right after it lasts.
+    fn end(&mut self, link: &mut Option<Link>, liveness: &mut Liveness, ack: Vec<u8>) {
+        if let Some(ended) = link.take() {
+            liveness.detach();
+            tokio::spawn(ended.close(Some(ack), CLOSE_DEADLINE));
+            let fault = TunnelFault::Terminated;
+            crate::vpn::f5::http::debug_log!("[f5-data] tunnel connection lost: {fault}");
+            self.report(fault);
+        }
+    }
+
     /// Record the local address of the connection that carries the tunnel.
     fn publish_local_ip(&self, link: Option<&Link>) {
         if let Some(current) = link {
@@ -1461,6 +1480,17 @@ fn echo_reply(ppp: &[u8], magic: u32) -> Option<Vec<u8>> {
     let pkt = parse_ppp_frame(ppp).ok()?;
     (pkt.proto == PPP_LCP && pkt.code == ECHOREQ)
         .then(|| f5_encap(&build_ncp_frame(&lcp_echo_reply(pkt.id, magic, &[]))))
+}
+
+/// The Terminate-Ack for a server LCP Terminate-Request, or `None` for any other
+/// frame.
+fn terminate_ack(ppp: &[u8]) -> Option<Vec<u8>> {
+    use crate::vpn::f5::ppp::{
+        build_ncp_frame, lcp_terminate_ack, parse_ppp_frame, PPP_LCP, TERMREQ,
+    };
+    let pkt = parse_ppp_frame(ppp).ok()?;
+    (pkt.proto == PPP_LCP && pkt.code == TERMREQ)
+        .then(|| f5_encap(&build_ncp_frame(&lcp_terminate_ack(pkt.id))))
 }
 
 /// The channels a session task shares with its [`NativeF5Backend`].
@@ -2566,6 +2596,63 @@ mod tests {
         );
 
         pump.abort();
+    }
+
+    /// What a real server sends 30 s after a resume took over a tunnel that it
+    /// still held.
+    #[cfg(feature = "test-actors")]
+    const NO_NETWORK_PROTOCOLS: &[u8] =
+        b"\xff\x03\xc0\x21\x05\x02\x00\x20No network protocols running";
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test(start_paused = true)]
+    async fn a_terminate_request_is_acknowledged_and_ends_the_connection() {
+        use crate::vpn::testkit::transport::MemoryTransport;
+        use crate::vpn::transport::NoopTun;
+
+        let (client, mut server) = MemoryTransport::pair();
+        let mut tun = NoopTun::default();
+        let shutdown = Arc::new(Notify::new());
+        let (events, mut reports) = mpsc::unbounded_channel();
+        let pump = tokio::spawn(async move {
+            let link = Link::new(Box::new(client));
+            pump_reporting(link, &mut tun, &shutdown, 1, events).await
+        });
+        let start = tokio::time::Instant::now();
+
+        server.send(&f5_encap(NO_NETWORK_PROTOCOLS)).await.unwrap();
+
+        assert_eq!(next_fault(&mut reports).await, TunnelFault::Terminated);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let mut buf = [0u8; 64];
+        let n = server.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], f5_encap(b"\xff\x03\xc0\x21\x06\x02\x00\x04"));
+        assert_eq!(server.recv(&mut buf).await.unwrap(), 0, "akon closes it");
+
+        pump.abort();
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test(start_paused = true)]
+    async fn a_resume_after_the_server_ends_a_taken_over_tunnel_lasts() {
+        use crate::vpn::testkit::f5_server_actor::F5ServerScript;
+
+        let mut session = TestSession::connect(F5ServerScript::default()).await;
+        session.backend.resume().await.unwrap();
+
+        // The server drops the old tunnel at the takeover, then ends the new one.
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        while session.events.try_recv().is_ok() {}
+        let ended = session
+            .next(|e| matches!(e, LifecycleEvent::HealthDegraded { .. }))
+            .await;
+        let fault = TunnelFault::Terminated;
+        assert_eq!(ended, LifecycleEvent::HealthDegraded { fault });
+        session.backend.resume().await.unwrap();
+        while session.events.try_recv().is_ok() {}
+
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(session.events.try_recv().is_err(), "the tunnel stays up");
     }
 
     #[cfg(feature = "test-actors")]

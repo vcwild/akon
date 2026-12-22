@@ -102,6 +102,20 @@ impl F5ServerScript {
     }
 }
 
+/// How long a tunnel lasts that took over a tunnel the server still held. A real
+/// F5 server then ends it with an LCP Terminate-Request that says "No network
+/// protocols running", and carries nothing more on the connection.
+const TAKEOVER_LIFE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Counts one open tunnel until it drops.
+struct OpenTunnel<'a>(&'a std::sync::atomic::AtomicU32);
+
+impl Drop for OpenTunnel<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The fake F5 server actor.
 pub struct F5ServerActor {
     script: F5ServerScript,
@@ -109,6 +123,8 @@ pub struct F5ServerActor {
     upgrades: std::sync::atomic::AtomicU32,
     /// How many logout requests carried the session cookie.
     logouts: std::sync::atomic::AtomicU32,
+    /// How many tunnels are open.
+    open: std::sync::atomic::AtomicU32,
     /// Ends the tunnel that serves the session when a resume takes it over.
     takeover: tokio::sync::Notify,
 }
@@ -120,6 +136,7 @@ impl F5ServerActor {
             script,
             upgrades: std::sync::atomic::AtomicU32::new(0),
             logouts: std::sync::atomic::AtomicU32::new(0),
+            open: std::sync::atomic::AtomicU32::new(0),
             takeover: tokio::sync::Notify::new(),
         }
     }
@@ -293,12 +310,30 @@ impl F5ServerActor {
             .poll_every
             .map(|every| tokio::time::interval_at(tokio::time::Instant::now() + every, every));
         let mut poll_id = 0u8;
+        let held = self.open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _open = OpenTunnel(&self.open);
+        let life = tokio::time::sleep(TAKEOVER_LIFE);
+        tokio::pin!(life);
+        let mut ended = false;
 
         loop {
             let n = tokio::select! {
                 // A resume took the session over: this tunnel ends.
                 _ = &mut takeover => return,
-                _ = next_poll(&mut polls) => {
+                _ = &mut life, if held > 0 && !ended => {
+                    ended = true;
+                    let mut end = build_ncp_frame(&ppp::lcp_terminate_request(2));
+                    let reason = b"No network protocols running";
+                    end.extend_from_slice(reason);
+                    let length = 4 + reason.len();
+                    let at = end.len() - length + 2;
+                    end[at..at + 2].copy_from_slice(&(length as u16).to_be_bytes());
+                    if transport.send(&f5_encap(&end)).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                _ = next_poll(&mut polls), if !ended => {
                     poll_id = poll_id.wrapping_add(1);
                     let poll = build_ncp_frame(&ppp::lcp_echo_request(poll_id, SERVER_MAGIC, &[]));
                     if transport.send(&f5_encap(&poll)).await.is_err() {
@@ -318,6 +353,14 @@ impl F5ServerActor {
             };
 
             for ppp_frame in frames {
+                if ended {
+                    // Nothing but the acknowledgement matters now.
+                    match parse_ppp_frame(&ppp_frame) {
+                        Ok(pkt) if pkt.proto == PPP_LCP && pkt.code == ppp::TERMACK => return,
+                        _ => continue,
+                    }
+                }
+
                 // Data-plane: if this is an IP packet, echo it back as a proper
                 // reply — SWAP source/destination so the reply is addressed to
                 // the client's tunnel IP (otherwise a verbatim echo would arrive

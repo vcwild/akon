@@ -382,6 +382,16 @@ pub fn lcp_echo_request(id: u8, magic: u32, data: &[u8]) -> NcpPacket {
     }
 }
 
+/// Build the LCP Terminate-Ack for the Terminate-Request `id`.
+pub fn lcp_terminate_ack(id: u8) -> NcpPacket {
+    NcpPacket {
+        proto: PPP_LCP,
+        code: TERMACK,
+        id,
+        options: Vec::new(),
+    }
+}
+
 /// Build an LCP Terminate-Request.
 pub fn lcp_terminate_request(id: u8) -> NcpPacket {
     NcpPacket {
@@ -650,13 +660,7 @@ impl PppNegotiator {
                 out.push(build_ncp_frame(&reply));
             }
             TERMREQ => {
-                let ack = NcpPacket {
-                    proto: PPP_LCP,
-                    code: TERMACK,
-                    id: pkt.id,
-                    options: Vec::new(),
-                };
-                out.push(build_ncp_frame(&ack));
+                out.push(build_ncp_frame(&lcp_terminate_ack(pkt.id)));
                 self.phase = PppPhase::Terminated;
             }
             // CONFNAK/CONFREJ for LCP, ECHOREP, etc.: nothing to do here.

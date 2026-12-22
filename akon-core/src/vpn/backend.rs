@@ -68,6 +68,10 @@ pub enum TunnelFault {
     /// The server closed the connection.
     #[error("the server closed the tunnel connection")]
     Closed,
+    /// The server ended the tunnel with an LCP Terminate-Request. The session
+    /// lives on.
+    #[error("the server ended the tunnel")]
+    Terminated,
     /// A send on the connection failed.
     #[error("a send on the tunnel connection failed")]
     SendFailed,
