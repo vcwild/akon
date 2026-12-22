@@ -194,9 +194,18 @@ pub fn record_in(state: &serde_json::Value) -> Option<SupervisorRecord> {
     serde_json::from_value(state.get("supervisor")?.clone()).ok()
 }
 
-/// Whether `pid` is a running akon process.
+/// Whether `pid` is a running akon process. A process that has exited but that
+/// its parent has not collected yet no longer counts.
 pub fn is_akon(pid: u64) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim_end() == "akon")
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| runs_akon(&stat))
+}
+
+/// Read `/proc/<pid>/stat`: the PID, the command in brackets, the state.
+fn runs_akon(stat: &str) -> bool {
+    let Some((_, rest)) = stat.split_once(" (") else {
+        return false;
+    };
+    matches!(rest.rsplit_once(") "), Some(("akon", state)) if !state.starts_with(['Z', 'X']))
 }
 
 /// Why and when recovery gave up.
@@ -244,6 +253,15 @@ pub fn notify(summary: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_running_akon_counts() {
+        assert!(runs_akon("4321 (akon) S 1 4321 4321 0 -1"));
+        assert!(!runs_akon("4321 (akon) Z 1 4321 4321 0 -1"));
+        assert!(!runs_akon("4321 (akon-helper) S 1 4321 4321 0 -1"));
+        assert!(!runs_akon("4321 (sh) S 1 4321 4321 0 -1"));
+        assert!(!runs_akon(""));
+    }
 
     fn record(phase: Phase, heartbeat_ms: u64) -> SupervisorRecord {
         SupervisorRecord {

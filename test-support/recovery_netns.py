@@ -18,6 +18,8 @@ Scenarios:
   silent     the tunnel is idle; the router drops the tunnel connection.
   pin        user traffic flows; the pin route to the server disappears.
   roam       user traffic flows; the host moves to a new address.
+  two_on     a second `akon vpn on` starts while the first still connects.
+  off_early  `akon vpn off` runs while `akon vpn on` still connects.
 
 The last line of output is one JSON object with the measurements.
 """
@@ -212,12 +214,12 @@ def start_server(server_bin, work):
     return server, lines, cert
 
 
-def start_akon(akon_bin, work, cert):
+def akon_env(work, cert):
     config_dir = os.path.join(work, "config")
-    os.makedirs(config_dir)
+    os.makedirs(config_dir, exist_ok=True)
     with open(os.path.join(config_dir, "config.toml"), "w") as f:
         f.write(f'[vpn]\nserver = "{SERVER_IP}:{PORT}"\nusername = "tester"\nprotocol = "f5"\n')
-    env = dict(
+    return dict(
         PATH=os.environ.get("PATH", "/usr/bin:/bin"),
         HOME=work,
         XDG_DATA_HOME=os.path.join(work, "data"),
@@ -229,9 +231,12 @@ def start_akon(akon_bin, work, cert):
         AKON_TEST_OTP_SECRET="JBSWY3DPEHPK3PXP",
         RUST_LOG="info",
     )
+
+
+def start_akon(akon_bin, work, cert):
     akon = subprocess.Popen(
         [akon_bin, "vpn", "on", "--foreground"],
-        env=env,
+        env=akon_env(work, cert),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -264,6 +269,85 @@ def scenario_roam(ctx):
     run("ip", "route", "replace", "default", "via", GATEWAY, "dev", "phy0")
 
 
+def block_server(ns):
+    """Drop every new and running connection to the server."""
+    rules = (
+        "table inet fault {\n"
+        f"  chain input {{ type filter hook input priority 0; tcp dport {PORT} drop; }}\n"
+        "}\n"
+    )
+    run("nft", "-f", "-", ns=ns, stdin=rules)
+
+
+def unblock_server(ns):
+    run("nft", "delete", "table", "inet", "fault", ns=ns)
+
+
+def tun_count():
+    return sum(link["ifname"].startswith("tun")
+               for link in json.loads(run("ip", "-j", "link", "show")))
+
+
+def scenario_two_on(args, work, cert, server_ns):
+    """Two supervisors would take the session from each other for ever."""
+    block_server(server_ns)
+    started = [start_akon(args.akon, work, cert)]
+    time.sleep(0.2)
+    started.append(start_akon(args.akon, work, cert))
+    time.sleep(0.3)
+    unblock_server(server_ns)
+    try:
+        wait_for("a tunnel", tun_state, 20)
+        time.sleep(4)
+        return {
+            "running": sum(akon.poll() is None for akon, _ in started),
+            "tunnels": tun_count(),
+            "exit_codes": sorted(akon.poll() for akon, _ in started
+                                 if akon.poll() is not None),
+            "connections_lost": sum("tunnel connection lost" in line
+                                    for _, lines in started for line in lines.since(0)),
+            "refused": any("another akon is already" in line
+                           for _, lines in started for line in lines.since(0)),
+            "log": [lines.since(0)[-12:] for _, lines in started],
+        }
+    finally:
+        for akon, _ in started:
+            stop(akon)
+
+
+def scenario_off_early(args, work, cert, server_ns):
+    """The server answers only after the user has already given up."""
+    block_server(server_ns)
+    akon, lines = start_akon(args.akon, work, cert)
+    try:
+        time.sleep(0.5)
+        asked_at = time.monotonic()
+        off = subprocess.run([args.akon, "vpn", "off"], env=akon_env(work, cert),
+                             capture_output=True, text=True)
+        off_ms = round((time.monotonic() - asked_at) * 1000)
+        unblock_server(server_ns)
+        time.sleep(4)
+        return {
+            "off_ms": off_ms,
+            "off_exit": off.returncode,
+            "off_said": off.stdout.splitlines(),
+            "running": int(akon.poll() is None),
+            "tunnels": tun_count(),
+            "log": lines.since(0)[-12:],
+        }
+    finally:
+        stop(akon)
+
+
+def stop(akon):
+    akon.send_signal(signal.SIGTERM)
+    try:
+        akon.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        akon.kill()
+
+
+COMMANDS = {"two_on": scenario_two_on, "off_early": scenario_off_early}
 BUSY = {"blackhole": scenario_blackhole, "pin": scenario_pin, "roam": scenario_roam}
 
 
@@ -271,7 +355,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--akon", required=True)
     parser.add_argument("--server", required=True)
-    parser.add_argument("--scenario", required=True, choices=sorted(BUSY) + ["silent"])
+    parser.add_argument("--scenario", required=True, choices=sorted([*BUSY, *COMMANDS, "silent"]))
     args = parser.parse_args()
 
     # A fresh network namespace has one link, lo, and a user namespace from
@@ -285,6 +369,14 @@ def main():
     hide_host_buses()
     work = tempfile.mkdtemp(prefix="akon-netns-")
     server, server_lines, cert = start_server(args.server, work)
+    if args.scenario in COMMANDS:
+        try:
+            report = COMMANDS[args.scenario](args, work, cert, server.pid)
+            print(json.dumps({"scenario": args.scenario, "ok": True, **report}))
+        finally:
+            server.kill()
+            server.wait()
+        return
     akon = None
     result = {"scenario": args.scenario}
     try:
@@ -339,11 +431,7 @@ def main():
         result["server_log"] = server_lines.since(0)[-20:]
     finally:
         if akon is not None:
-            akon.send_signal(signal.SIGTERM)
-            try:
-                akon.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                akon.kill()
+            stop(akon)
         server.kill()
         server.wait()
     print(json.dumps(result))

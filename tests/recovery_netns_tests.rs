@@ -1,5 +1,6 @@
 //! End-to-end recovery tests: the real `akon vpn on` against the F5 test server
-//! in a private network, with the path broken in four ways.
+//! in a private network, with the path broken in four ways,
+//! and with `akon vpn` commands that overlap.
 //!
 //! `test-support/recovery_netns.py` builds the network inside `unshare -rnm`,
 //! starts both programs, breaks the path and reports what the user's traffic
@@ -36,8 +37,27 @@ fn server_binary() -> PathBuf {
     server
 }
 
-/// Run one scenario and return its report.
+/// Run one recovery scenario and check what every recovery must keep.
 fn run(scenario: &str) -> Option<Value> {
+    let report = report(scenario)?;
+    assert_eq!(
+        report["same_tunnel"], true,
+        "{scenario} rebuilt the tun: {}",
+        report["tunnel"]
+    );
+    assert_eq!(
+        report["pin_after"], report["pin_before"],
+        "{scenario} lost the pin route"
+    );
+    assert_eq!(
+        report["tun_ipv6_off"], true,
+        "{scenario} left IPv6 on the tun"
+    );
+    Some(report)
+}
+
+/// Run one scenario and return its report.
+fn report(scenario: &str) -> Option<Value> {
     if !enabled() {
         eprintln!("skipping: set AKON_RUN_TUN_TESTS=1 to run the recovery scenarios");
         return None;
@@ -66,19 +86,6 @@ fn run(scenario: &str) -> Option<Value> {
         });
     eprintln!("{scenario}: {report:#}");
     assert_eq!(report["ok"], true, "{scenario} failed: {}", report["error"]);
-    assert_eq!(
-        report["same_tunnel"], true,
-        "{scenario} rebuilt the tun: {}",
-        report["tunnel"]
-    );
-    assert_eq!(
-        report["pin_after"], report["pin_before"],
-        "{scenario} lost the pin route"
-    );
-    assert_eq!(
-        report["tun_ipv6_off"], true,
-        "{scenario} left IPv6 on the tun"
-    );
     Some(report)
 }
 
@@ -147,4 +154,27 @@ fn a_roam_to_a_new_address_resumes_at_once() {
         "the tunnel connection's local address is gone"
     ));
     assert!(logged(&report, "resumed the session on a new connection"));
+}
+
+#[test]
+fn two_vpn_on_at_once_leave_one_supervisor() {
+    let Some(report) = report("two_on") else {
+        return;
+    };
+    assert_eq!(report["running"], 1, "{report:#}");
+    assert_eq!(report["tunnels"], 1, "{report:#}");
+    assert_eq!(report["exit_codes"], serde_json::json!([1]), "{report:#}");
+    assert_eq!(report["refused"], true, "{report:#}");
+    assert_eq!(report["connections_lost"], 0, "{report:#}");
+}
+
+#[test]
+fn vpn_off_stops_an_akon_that_still_connects() {
+    let Some(report) = report("off_early") else {
+        return;
+    };
+    assert_eq!(report["off_exit"], 0, "{report:#}");
+    assert!(ms(&report, "off_ms") <= 2_000, "{report:#}");
+    assert_eq!(report["running"], 0, "{report:#}");
+    assert_eq!(report["tunnels"], 0, "{report:#}");
 }

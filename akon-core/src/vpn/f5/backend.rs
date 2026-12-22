@@ -371,19 +371,33 @@ impl VpnBackend for NativeF5Backend {
             let mut conn = HttpConn::new(initial_transport, factory);
 
             // Bound only the handshake so a misbehaving peer can't hang setup.
-            let handshake = tokio::time::timeout(
-                Duration::from_secs(20),
-                run_handshake(
-                    &mut conn,
-                    &host,
-                    server_ip,
-                    &device,
-                    &credentials,
-                    &tx,
-                    &shared,
-                ),
-            )
-            .await;
+            let handshake = async {
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    run_handshake(
+                        &mut conn,
+                        &host,
+                        server_ip,
+                        &device,
+                        &credentials,
+                        &tx,
+                        &shared,
+                    ),
+                )
+                .await
+            };
+            let handshake = tokio::select! {
+                done = handshake => done,
+                // A stop came first. Nothing on the host has changed yet.
+                _ = shutdown.notified() => {
+                    let _ = tokio::task::spawn_blocking(move || drop(tun)).await;
+                    shared.lock().expect("poisoned").alive = false;
+                    let _ = tx.send(LifecycleEvent::Disconnected {
+                        reason: crate::vpn::backend::DisconnectReason::UserRequested,
+                    });
+                    return;
+                }
+            };
             // The password is needed only for the login.
             drop(credentials);
 
