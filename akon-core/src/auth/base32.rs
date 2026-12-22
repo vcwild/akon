@@ -39,9 +39,13 @@ pub fn decode_base32(input: &str) -> Result<Vec<u8>, OtpError> {
 
     // Step 3: Decode with casefold (case-insensitive)
     // Using data_encoding crate which supports case-insensitive decoding
-    use data_encoding::BASE32;
+    // The bits left over after the last whole byte carry nothing. Python and the
+    // authenticator apps ignore them, so a secret may have some set.
+    let mut spec = data_encoding::BASE32.specification();
+    spec.check_trailing_bits = false;
+    let base32 = spec.encoding().map_err(|_| OtpError::InvalidBase32)?;
 
-    BASE32
+    base32
         .decode(padded.to_uppercase().as_bytes())
         .map_err(|_| OtpError::InvalidBase32)
 }
@@ -113,6 +117,13 @@ mod tests {
 
         assert_eq!(upper, lower);
         assert_eq!(upper, mixed);
+    }
+
+    #[test]
+    fn bits_after_the_last_whole_byte_are_ignored() {
+        // Python: base64.b32decode("AB======") == b"\x00"
+        assert_eq!(decode_base32("AB"), Ok(vec![0]));
+        assert_eq!(decode_base32("AA"), Ok(vec![0]));
     }
 
     #[test]
