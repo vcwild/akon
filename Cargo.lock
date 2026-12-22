@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "akon"
-version = "2.1.1"
+version = "3.0.0"
 dependencies = [
  "akon-core",
  "cargo-tarpaulin",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "akon-core"
-version = "2.1.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "async-trait",

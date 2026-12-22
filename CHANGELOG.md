@@ -3,7 +3,7 @@
 All notable changes to akon are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [3.0.0] — unreleased
+## [3.0.0] — 2026-12-22
 
 akon now recovers a frozen tunnel by itself, usually within a few seconds.
 `--force` is no longer necessary. This release removes config keys, so read the
@@ -46,7 +46,8 @@ wording and exit codes in the breaking changes below.
   and `failed (frozen)`. The exit codes are:
   - 0: connected, recovering or waiting for the network.
   - 1: not connected, or stopped after recovery gave up.
-  - 2: the state file is stale.
+  - 2: the akon process died and left its state behind. `akon vpn off`
+    cleans up.
   - 3: the supervisor is frozen. This code is new.
 
 ### Added
