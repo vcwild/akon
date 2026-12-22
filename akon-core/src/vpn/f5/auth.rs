@@ -12,6 +12,7 @@
 //! cookies required, combined header formatted as
 //! `"MRHSession=%s; F5_ST=%s"`.
 
+use super::config::decode_entities;
 use std::collections::HashMap;
 
 /// The F5 session cookie. Set repeatedly during the exchange; not sufficient on
@@ -143,13 +144,13 @@ impl F5AuthForm {
     /// Parse the first `<form>...</form>` from an HTML document.
     ///
     /// Returns `None` if no form is found. Tolerant of attribute ordering,
-    /// single/double quotes, and self-closing `<input/>` tags. This is a
+    /// any quoting, and self-closing `<input/>` tags. This is a
     /// purpose-built scanner for the flat F5 login page, not a general HTML
     /// parser (mirroring the dependency-light approach used for the F5 XML).
     pub fn parse(html: &str) -> Option<F5AuthForm> {
         let lower = html.to_ascii_lowercase();
         let form_start = lower.find("<form")?;
-        let after_form_tag = form_start + lower[form_start..].find('>')? + 1;
+        let after_form_tag = form_start + tag_attributes(&html[form_start..]).1?;
         let form_open_tag = &html[form_start..after_form_tag];
 
         let id = tag_attr(form_open_tag, "id").unwrap_or_default();
@@ -167,10 +168,9 @@ impl F5AuthForm {
         let mut cursor = 0;
         while let Some(rel) = lower_body[cursor..].find("<input") {
             let start = cursor + rel;
-            let end = body[start..]
-                .find('>')
-                .map(|i| start + i + 1)
-                .unwrap_or(body.len());
+            let end = tag_attributes(&body[start..])
+                .1
+                .map_or(body.len(), |end| start + end);
             let tag = &body[start..end];
             let name = tag_attr(tag, "name").unwrap_or_default();
             if !name.is_empty() {
@@ -216,40 +216,55 @@ impl F5AuthForm {
     }
 }
 
-/// Extract an attribute value from a tag string (`<tag a="x" b='y'>`), tolerant
-/// of single/double quotes and surrounding whitespace. Case-insensitive name.
+/// Extract an attribute value from a tag string (`<tag a="x" b='y' c=z>`), with
+/// its character references decoded. `attr` is in lower case.
 fn tag_attr(tag: &str, attr: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let needle = format!("{}=", attr);
-    let mut search = 0;
-    while let Some(rel) = lower[search..].find(&needle) {
-        let at = search + rel;
-        // Ensure the char before the attr name is a word boundary (space, quote,
-        // or tag start) to avoid matching substrings like "xid=".
-        let prev_ok = at == 0
-            || lower.as_bytes()[at - 1].is_ascii_whitespace()
-            || lower.as_bytes()[at - 1] == b'<';
-        let val_start = at + needle.len();
-        if !prev_ok || val_start >= tag.len() {
-            search = at + needle.len();
-            continue;
+    let (attributes, _) = tag_attributes(tag);
+    attributes
+        .into_iter()
+        .find(|(name, _)| name == attr)
+        .map(|(_, value)| value)
+}
+
+/// Read the tag at the start of `html` as a browser does: a quoted value may
+/// hold `>`, and one without quotes ends at white space or `>`. Returns the
+/// attributes, names in lower case, and the position after the tag, or `None`
+/// when the tag never closes. The tag's own name comes first, as an attribute
+/// with no value.
+fn tag_attributes(html: &str) -> (Vec<(String, String)>, Option<usize>) {
+    let blank = |c: char| c.is_ascii_whitespace();
+    let mut attributes = Vec::new();
+    let mut rest = html;
+    loop {
+        rest = rest.trim_start_matches(|c| blank(c) || c == '/');
+        if rest.is_empty() {
+            return (attributes, None);
         }
-        let bytes = tag.as_bytes();
-        let (quote, content_start) = match bytes[val_start] {
-            b'"' => (Some(b'"'), val_start + 1),
-            b'\'' => (Some(b'\''), val_start + 1),
-            _ => (None, val_start),
-        };
-        let content = &tag[content_start..];
-        let end = match quote {
-            Some(q) => content.find(q as char).unwrap_or(content.len()),
-            None => content
-                .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
-                .unwrap_or(content.len()),
-        };
-        return Some(content[..end].to_string());
+        if let Some(after) = rest.strip_prefix('>') {
+            return (attributes, Some(html.len() - after.len()));
+        }
+        // A name has at least one character, whatever that is.
+        let first = rest.chars().next().map_or(0, char::len_utf8);
+        let end = rest[first..]
+            .find(|c| blank(c) || matches!(c, '/' | '>' | '='))
+            .map_or(rest.len(), |end| first + end);
+        let name = rest[..end].to_ascii_lowercase();
+        rest = rest[end..].trim_start_matches(blank);
+
+        let mut value = "";
+        if let Some(after) = rest.strip_prefix('=') {
+            let after = after.trim_start_matches(blank);
+            let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''));
+            (value, rest) = match quote {
+                Some(quote) => after[1..].split_once(quote).unwrap_or((&after[1..], "")),
+                None => {
+                    let end = after.find(|c| blank(c) || c == '>');
+                    after.split_at(end.unwrap_or(after.len()))
+                }
+            };
+        }
+        attributes.push((name, decode_entities(value)));
     }
-    None
 }
 
 /// Build the urlencoded body for the credential POST: `"username=..&password=.."`.
@@ -474,6 +489,32 @@ mod tests {
         assert_eq!(form.id, "auth_form");
         assert_eq!(form.action, "/step2");
         assert_eq!(form.fields.len(), 2);
+    }
+
+    #[test]
+    fn a_form_action_without_quotes_keeps_its_slashes() {
+        let form = F5AuthForm::parse("<form id=auth_form action=/my.policy>").unwrap();
+        assert_eq!(form.id, "auth_form");
+        assert_eq!(form.action, "/my.policy");
+    }
+
+    #[test]
+    fn character_references_in_a_form_are_decoded() {
+        let html = "<form action=\"/my.policy?a=1&amp;b=2\">\
+<input type=\"hidden\" name=\"token\" value=\"x&#43;y&quot;\"></form>";
+        let form = F5AuthForm::parse(html).unwrap();
+        assert_eq!(form.action, "/my.policy?a=1&b=2");
+        assert_eq!(form.fields[0].value, "x+y\"");
+    }
+
+    #[test]
+    fn a_quoted_value_can_hold_a_closing_bracket_or_another_attribute() {
+        let html = "<form><input onkeyup=\"if (n > 0) go()\" title=\"the name=x\" \
+name = \"password\" type=\"password\"></form>";
+        let form = F5AuthForm::parse(html).unwrap();
+        assert_eq!(form.fields.len(), 1);
+        assert_eq!(form.fields[0].name, "password");
+        assert!(form.fields[0].is_password());
     }
 
     #[test]
