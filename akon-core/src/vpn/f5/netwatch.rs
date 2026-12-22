@@ -12,8 +12,11 @@
 //!   the server is missing, goes into the tun, or leaves through an interface
 //!   that cannot carry traffic, the watch pins the server to the current
 //!   default gateway again. The kernel can drop the pin without a notice.
-//! - **Sleep**: a burst that follows a suspend reports how long the host
-//!   slept, from the gap between `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC`.
+//! - **Failed reads**: a read or a pin that fails is repeated after another
+//!   [`SETTLE`], since the kernel may send no more news.
+//! - **Sleep**: the first report after a suspend that the network is up says
+//!   how long the host slept, from the gap between `CLOCK_BOOTTIME` and
+//!   `CLOCK_MONOTONIC`.
 
 use crate::vpn::f5::http::debug_log;
 use crate::vpn::f5::liveness::boottime;
@@ -50,7 +53,7 @@ pub enum NetChange {
 }
 
 /// The kernel's answers the watch reads, so that tests can supply them.
-pub(crate) trait Kernel {
+pub trait Kernel {
     fn default_routes(&mut self) -> io::Result<Vec<DefaultRoute>>;
     fn link_usable(&mut self, ifindex: u32) -> io::Result<bool>;
     fn ipv4_addresses(&mut self) -> io::Result<Vec<(u32, Ipv4Addr)>>;
@@ -93,6 +96,8 @@ struct Evaluator {
     /// The server address whose pin the watch keeps.
     server_pin: Option<Ipv4Addr>,
     last: Option<NetState>,
+    /// The last read could not pin the server, so the watch reads again soon.
+    pin_failed: bool,
 }
 
 impl Evaluator {
@@ -101,6 +106,7 @@ impl Evaluator {
             tun,
             server_pin,
             last: None,
+            pin_failed: false,
         }
     }
 
@@ -110,7 +116,7 @@ impl Evaluator {
             .is_some_and(|state| state.uplink.is_some())
     }
 
-    fn read(&self, kernel: &mut dyn Kernel) -> io::Result<NetState> {
+    fn read(&mut self, kernel: &mut dyn Kernel) -> io::Result<NetState> {
         let found = kernel.ipv4_addresses()?;
         let mut uplink = None;
         for route in kernel.default_routes()? {
@@ -136,15 +142,18 @@ impl Evaluator {
         })
     }
 
-    /// Pin `server` to `uplink` again when its route cannot reach it.
+    /// Pin `server` to `uplink` again when its route cannot reach it. A kernel
+    /// that refuses the pin, as it does while the gateway is not reachable yet,
+    /// must not hide that the network is up.
     fn keep_pin(
-        &self,
+        &mut self,
         kernel: &mut dyn Kernel,
         server: Ipv4Addr,
         uplink: Option<DefaultRoute>,
     ) -> io::Result<Option<Route>> {
         let route = kernel.route_to(server)?;
         let Some(via) = uplink else {
+            self.pin_failed = false;
             return Ok(route);
         };
         let broken = match route.and_then(|route| route.oif) {
@@ -153,9 +162,17 @@ impl Evaluator {
             Some(oif) => oif != via.oif && !kernel.link_usable(oif)?,
         };
         if !broken {
+            self.pin_failed = false;
             return Ok(route);
         }
-        kernel.pin(server, via)?;
+        if let Err(e) = kernel.pin(server, via) {
+            if !self.pin_failed {
+                debug_log!("[net] cannot pin the VPN server yet: {e}");
+            }
+            self.pin_failed = true;
+            return Ok(route);
+        }
+        self.pin_failed = false;
         debug_log!(
             "[net] pinned the VPN server to the physical network again, through {}",
             via.gateway
@@ -235,13 +252,17 @@ fn monotonic() -> Duration {
 }
 
 /// Watches the network for one tun.
-pub struct NetWatch {
+pub struct NetWatch<K = NetlinkSocket> {
     listener: NetlinkListener,
-    kernel: NetlinkSocket,
+    kernel: K,
     eval: Evaluator,
     clock: SleepClock,
+    /// How long the host slept, until a report that the network is up says so.
+    slept: Option<Duration>,
     /// When the current burst settles.
     settles_at: Option<Instant>,
+    /// The last read failed, and the log says so.
+    read_failed: bool,
 }
 
 impl NetWatch {
@@ -259,10 +280,14 @@ impl NetWatch {
             kernel,
             eval,
             clock: SleepClock::new(),
+            slept: None,
             settles_at: None,
+            read_failed: false,
         })
     }
+}
 
+impl<K: Kernel> NetWatch<K> {
     /// Whether the network was up at the last read.
     pub fn is_up(&self) -> bool {
         self.eval.is_up()
@@ -285,11 +310,38 @@ impl NetWatch {
             tokio::time::sleep_until(settles_at).await;
             self.settles_at = None;
             self.listener.drain();
-            let slept = self.clock.slept();
-            match self.eval.settle(&mut self.kernel, slept) {
-                Ok(Some(change)) => return change,
-                Ok(None) => {}
-                Err(e) => debug_log!("[net] reading the network failed: {e}"),
+            if let Some(change) = self.read_now() {
+                return change;
+            }
+        }
+    }
+
+    /// Read the network and say what changed. A failed read or pin starts
+    /// another burst: the kernel may have no more news, and the change that
+    /// this read missed would stay unseen.
+    fn read_now(&mut self) -> Option<NetChange> {
+        self.slept = match (self.slept, self.clock.slept()) {
+            (Some(before), Some(now)) => Some(before + now),
+            (before, now) => before.or(now),
+        };
+        let read = self.eval.settle(&mut self.kernel, self.slept);
+        if read.is_err() || self.eval.pin_failed {
+            self.settles_at = Some(Instant::now() + SETTLE);
+        }
+        match read {
+            Ok(change) => {
+                self.read_failed = false;
+                if self.eval.is_up() {
+                    self.slept = None;
+                }
+                change
+            }
+            Err(e) => {
+                if !self.read_failed {
+                    debug_log!("[net] reading the network failed, trying again: {e}");
+                }
+                self.read_failed = true;
+                None
             }
         }
     }
@@ -313,10 +365,18 @@ mod tests {
         /// The interface the route to the server leaves through.
         server_oif: Option<u32>,
         pins: Vec<DefaultRoute>,
+        /// How many reads of the default routes still fail.
+        failing_reads: u32,
+        /// How many pins still fail.
+        failing_pins: u32,
     }
 
     impl Kernel for FakeKernel {
         fn default_routes(&mut self) -> io::Result<Vec<DefaultRoute>> {
+            if self.failing_reads > 0 {
+                self.failing_reads -= 1;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             Ok(self.defaults.clone())
         }
         fn link_usable(&mut self, ifindex: u32) -> io::Result<bool> {
@@ -335,6 +395,10 @@ mod tests {
             }))
         }
         fn pin(&mut self, _dest: Ipv4Addr, via: DefaultRoute) -> io::Result<()> {
+            if self.failing_pins > 0 {
+                self.failing_pins -= 1;
+                return Err(io::Error::from_raw_os_error(libc::ENETUNREACH));
+            }
             self.pins.push(via);
             self.server_oif = Some(via.oif);
             Ok(())
@@ -360,8 +424,79 @@ mod tests {
             usable: vec![WIFI, TUN],
             addresses: vec![wifi_address(), (TUN, Ipv4Addr::new(10, 20, 30, 40))],
             server_oif: Some(WIFI),
-            pins: vec![],
+            ..FakeKernel::default()
         }
+    }
+
+    /// The host before Wi-Fi is back.
+    fn offline() -> FakeKernel {
+        FakeKernel {
+            usable: vec![TUN],
+            ..FakeKernel::default()
+        }
+    }
+
+    /// A watch that last saw the network down and reads `kernel` next.
+    fn watch_after_down(kernel: FakeKernel) -> NetWatch<FakeKernel> {
+        let mut eval = Evaluator::new(TUN, Some(SERVER));
+        assert_eq!(eval.settle(&mut offline(), None).unwrap(), None);
+        NetWatch {
+            listener: NetlinkListener::open().unwrap(),
+            kernel,
+            eval,
+            clock: SleepClock::new(),
+            slept: None,
+            settles_at: Some(Instant::now()),
+            read_failed: false,
+        }
+    }
+
+    async fn next_change(watch: &mut NetWatch<FakeKernel>) -> NetChange {
+        tokio::time::timeout(Duration::from_secs(5), watch.next())
+            .await
+            .expect("the watch reports the change")
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_repeated_until_the_network_shows_up() {
+        let mut watch = watch_after_down(FakeKernel {
+            failing_reads: 2,
+            ..on_wifi()
+        });
+
+        assert_eq!(next_change(&mut watch).await, up(None));
+        assert!(watch.is_up());
+    }
+
+    #[tokio::test]
+    async fn a_failed_pin_keeps_the_network_up_and_is_repeated() {
+        let mut watch = watch_after_down(FakeKernel {
+            failing_pins: 1,
+            server_oif: Some(TUN),
+            ..on_wifi()
+        });
+
+        assert_eq!(next_change(&mut watch).await, up(None));
+        assert!(watch.kernel.pins.is_empty(), "the first pin failed");
+
+        // The repaired route is a change of its own.
+        assert_eq!(next_change(&mut watch).await, up(None));
+        assert_eq!(watch.kernel.pins, vec![wifi_route()]);
+    }
+
+    #[tokio::test]
+    async fn a_sleep_is_kept_until_the_network_is_back() {
+        let mut watch = watch_after_down(offline());
+        let night = Duration::from_secs(8 * 3600);
+        // The first burst after the wake: Wi-Fi is not back yet.
+        watch.slept = Some(night);
+        assert_eq!(watch.read_now(), None);
+
+        watch.kernel = on_wifi();
+        watch.settles_at = Some(Instant::now());
+
+        assert_eq!(next_change(&mut watch).await, up(Some(night)));
+        assert_eq!(watch.slept, None, "reported once");
     }
 
     fn watching(kernel: &mut FakeKernel) -> Evaluator {
