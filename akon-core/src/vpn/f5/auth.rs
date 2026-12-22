@@ -176,7 +176,8 @@ impl F5AuthForm {
             if !name.is_empty() {
                 fields.push(FormField {
                     name,
-                    kind: tag_attr(tag, "type").unwrap_or_else(|| "text".to_string()),
+                    kind: tag_attr(tag, "type")
+                        .map_or_else(|| "text".to_string(), |kind| kind.to_ascii_lowercase()),
                     value: tag_attr(tag, "value").unwrap_or_default(),
                 });
             }
@@ -515,6 +516,13 @@ name = \"password\" type=\"password\"></form>";
         assert_eq!(form.fields.len(), 1);
         assert_eq!(form.fields[0].name, "password");
         assert!(form.fields[0].is_password());
+    }
+
+    #[test]
+    fn an_input_type_in_upper_case_still_gets_the_password() {
+        let html = "<FORM><INPUT TYPE=\"PASSWORD\" NAME=\"password\"></FORM>";
+        let form = F5AuthForm::parse(html).unwrap();
+        assert_eq!(form.build_submission("user", "secret"), "password=secret");
     }
 
     #[test]
