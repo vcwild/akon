@@ -326,7 +326,11 @@ fn prompt_input(prompt: &str) -> Result<String, AkonError> {
     io::stdout().flush().map_err(AkonError::Io)?;
 
     let mut input = String::new();
-    io::stdin().read_line(&mut input).map_err(AkonError::Io)?;
+    let read = io::stdin().read_line(&mut input).map_err(AkonError::Io)?;
+    if read == 0 {
+        // The input is closed, so asking again can get no answer.
+        return Err(AkonError::Io(io::ErrorKind::UnexpectedEof.into()));
+    }
 
     Ok(input.trim_end().to_string())
 }

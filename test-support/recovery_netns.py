@@ -20,6 +20,8 @@ Scenarios:
   roam       user traffic flows; the host moves to a new address.
   two_on     a second `akon vpn on` starts while the first still connects.
   off_early  `akon vpn off` runs while `akon vpn on` still connects.
+  crash      akon is killed, then `akon vpn on` and `akon vpn off` run.
+  hangup     the terminal closes as soon as `akon vpn on` returns.
 
 The last line of output is one JSON object with the measurements.
 """
@@ -27,6 +29,7 @@ The last line of output is one JSON object with the measurements.
 import argparse
 import json
 import os
+import pty
 import signal
 import socket
 import subprocess
@@ -339,6 +342,76 @@ def scenario_off_early(args, work, cert, server_ns):
         stop(akon)
 
 
+def rp_filter(value=None):
+    path = "/proc/sys/net/ipv4/conf/all/rp_filter"
+    if value is not None:
+        with open(path, "w") as f:
+            f.write(value)
+    with open(path) as f:
+        return f.read().strip()
+
+
+def host_state():
+    return {"rp_filter": rp_filter(), "pin": pin_route(), "tunnels": tun_count()}
+
+
+def scenario_crash(args, work, cert, server_ns):
+    """The next `vpn on` finds the host as the killed akon left it."""
+    rp_filter("1")
+    before = host_state()
+    akon, _ = start_akon(args.akon, work, cert)
+    wait_for("a tunnel", tun_state, 20)
+    akon.kill()
+    akon.wait()
+    left_behind = host_state()
+    akon, lines = start_akon(args.akon, work, cert)
+    try:
+        wait_for("a second tunnel", tun_state, 20)
+        time.sleep(1)
+        off = subprocess.run([args.akon, "vpn", "off"], env=akon_env(work, cert),
+                             capture_output=True, text=True)
+        return {
+            "before": before,
+            "left_behind": left_behind,
+            "after": host_state(),
+            "off_exit": off.returncode,
+            "log": lines.since(0)[-20:],
+        }
+    finally:
+        stop(akon)
+
+
+def scenario_hangup(args, work, cert, server_ns):
+    """`terminal -e "akon vpn on"`: akon's parent leads the terminal's session,
+    so its exit hangs up every process left in that session."""
+    env = akon_env(work, cert)
+    pid, terminal = pty.fork()
+    if pid == 0:
+        os.execve(args.akon, [args.akon, "vpn", "on"], env)
+    said = b""
+    while True:
+        try:
+            chunk = os.read(terminal, 4096)
+        except OSError:  # the last process closed the terminal
+            break
+        if not chunk:
+            break
+        said += chunk
+    _, status = os.waitpid(pid, 0)
+    os.close(terminal)
+    time.sleep(3)
+    tunnels = tun_count()
+    off = subprocess.run([args.akon, "vpn", "off"], env=env, capture_output=True, text=True)
+    return {
+        "on_exit": os.waitstatus_to_exitcode(status),
+        "on_said": said.decode(errors="replace").splitlines()[-12:],
+        "tunnels": tunnels,
+        "off_exit": off.returncode,
+        "off_said": off.stdout.splitlines(),
+        "tunnels_after_off": tun_count(),
+    }
+
+
 def stop(akon):
     akon.send_signal(signal.SIGTERM)
     try:
@@ -347,7 +420,12 @@ def stop(akon):
         akon.kill()
 
 
-COMMANDS = {"two_on": scenario_two_on, "off_early": scenario_off_early}
+COMMANDS = {
+    "two_on": scenario_two_on,
+    "off_early": scenario_off_early,
+    "crash": scenario_crash,
+    "hangup": scenario_hangup,
+}
 BUSY = {"blackhole": scenario_blackhole, "pin": scenario_pin, "roam": scenario_roam}
 
 

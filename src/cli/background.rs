@@ -123,9 +123,12 @@ mod imp {
         // The child keeps running after this function returns; `try_wait`
         // below only notices when it exits before reporting.
 
-        // Poll for the ready file (bounded: 60 s). The child writes it once
-        // Connected or on failure.
-        let timeout = Duration::from_secs(60);
+        // Poll for the ready file. The child writes it once Connected or on
+        // failure. Its own limits add up to about 90 s: 30 for the keyring, 20
+        // for the login, and the rest for the name lookup, the connection and
+        // the host's DNS. An earlier end here would report a failure for a VPN
+        // that then connects.
+        let timeout = Duration::from_secs(95);
         let start = Instant::now();
         let ready = loop {
             if let Ok(content) = fs::read_to_string(&ready_file) {
@@ -224,6 +227,18 @@ fn strip_log_time(line: &str) -> &str {
 #[cfg(target_os = "linux")]
 pub use imp::{run_vpn_on_background, vpn_log_path};
 
+/// Leave the terminal's session before the parent returns the terminal, so that
+/// closing it does not send SIGHUP to the background akon. Until then a Ctrl-C in
+/// the terminal must still reach it. Does nothing in the foreground.
+#[cfg(target_os = "linux")]
+pub fn leave_terminal() {
+    if std::env::var_os("AKON_BACKGROUND_READY_FILE").is_some() {
+        if let Err(e) = nix::unistd::setsid() {
+            tracing::warn!("cannot leave the terminal's session: {e}");
+        }
+    }
+}
+
 /// Write the connect result to the ready file so the parent process (which
 /// spawned us as a background child) can read it and print the summary.
 /// Called from `native_connect_once` once `Connected` (or `Failed`) is received.
@@ -235,7 +250,8 @@ pub fn signal_ready(result: BackgroundReady) {
         BackgroundReady::Connected { ip, device } => format!("OK\t{ip}\t{device}"),
         BackgroundReady::Failed { message } => format!("FAIL\t{message}"),
     };
-    let _ = std::fs::write(path, content);
+    // The parent reads the file as soon as it exists, so it must be complete.
+    let _ = crate::cli::supervision::write_atomic(std::path::Path::new(&path), &content);
 }
 
 /// The result written to the ready file.

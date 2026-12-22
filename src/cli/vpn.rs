@@ -145,7 +145,7 @@ async fn run_vpn_on_native(
         secrets = read_login_secrets(&config.username) => secrets?,
     };
     let Some((mut backend, mut events)) =
-        native_connect_once(config, state_path, &secrets, &mut stop).await?
+        native_connect_once(config, state_path, &secrets, &mut stop, Duration::ZERO).await?
     else {
         return Err(stopped_while_connecting());
     };
@@ -210,12 +210,42 @@ fn stopped_while_connecting() -> AkonError {
     })
 }
 
-/// Resolves when the user stops the supervisor: Ctrl-C, or SIGTERM from
-/// `akon vpn off`.
+/// How long recovery keeps trying to reach the server before a login counts as
+/// failed. The next login is at least 70 s away, and a network that just came
+/// back can miss the first try.
+#[cfg(target_os = "linux")]
+const REACH_PATIENCE: Duration = Duration::from_secs(5);
+
+/// The time between two tries to reach the server for one login.
+#[cfg(target_os = "linux")]
+const REACH_GAP: Duration = Duration::from_secs(1);
+
+/// Run `connect` until it works, or until a try fails with `patience` used up.
+/// No credentials are sent yet, so a repeat costs the server one connection.
+#[cfg(target_os = "linux")]
+async fn reach<T, E: std::fmt::Display, F: std::future::Future<Output = Result<T, E>>>(
+    mut connect: impl FnMut() -> F,
+    patience: Duration,
+) -> Result<T, E> {
+    let started = tokio::time::Instant::now();
+    loop {
+        match connect().await {
+            Err(e) if started.elapsed() + REACH_GAP <= patience => {
+                warn!("cannot reach the server yet: {e}");
+                tokio::time::sleep(REACH_GAP).await;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Resolves when the user stops the supervisor: Ctrl-C, SIGTERM from
+/// `akon vpn off`, or SIGHUP when the terminal of `--foreground` closes.
 #[cfg(target_os = "linux")]
 struct StopSignal {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
 }
 
 #[cfg(target_os = "linux")]
@@ -232,6 +262,7 @@ impl StopSignal {
         Ok(Self {
             interrupt: listen(SignalKind::interrupt())?,
             terminate: listen(SignalKind::terminate())?,
+            hangup: listen(SignalKind::hangup())?,
         })
     }
 
@@ -239,6 +270,7 @@ impl StopSignal {
         tokio::select! {
             _ = self.interrupt.recv() => info!("Ctrl-C received; stopping"),
             _ = self.terminate.recv() => info!("SIGTERM received; stopping"),
+            _ = self.hangup.recv() => info!("the terminal closed; stopping"),
         }
     }
 }
@@ -319,6 +351,7 @@ async fn native_connect_once(
     state_path: &std::path::Path,
     secrets: &LoginSecrets,
     stop: &mut StopSignal,
+    patience: Duration,
 ) -> Result<
     Option<(
         akon_core::vpn::f5::NativeF5Backend,
@@ -344,7 +377,7 @@ async fn native_connect_once(
 
     let reached = tokio::select! {
         _ = stop.recv() => return Ok(None),
-        reached = NativeF5Backend::connect_from_config(config) => reached,
+        reached = reach(|| NativeF5Backend::connect_from_config(config), patience) => reached,
     };
     let mut backend = reached.map_err(|e| {
         error!("native F5 connect failed: {e}");
@@ -395,6 +428,7 @@ async fn native_connect_once(
                     &crate::cli::background::vpn_log_path(),
                 ));
 
+                crate::cli::background::leave_terminal();
                 // Signal the parent (if we are running as a background child)
                 // so it can print the summary and return the terminal.
                 crate::cli::background::signal_ready(
@@ -801,7 +835,13 @@ impl Supervisor<'_> {
         ladder: &mut akon_core::vpn::recovery::Ladder,
     ) -> Result<Attempt, AkonError> {
         stop_session(self.backend, self.events, false).await;
-        let login = native_connect_once(self.config, self.state_path, self.secrets, self.stop);
+        let login = native_connect_once(
+            self.config,
+            self.state_path,
+            self.secrets,
+            self.stop,
+            REACH_PATIENCE,
+        );
         match beating(&mut self.record, &mut self.beat, login).await {
             Ok(None) => Ok(Attempt::Stopped),
             Ok(Some((backend, events))) => {
@@ -950,7 +990,12 @@ pub async fn run_vpn_on(force: bool, foreground: bool) -> Result<(), AkonError> 
                         "[WARN]".bright_yellow(),
                         "Cleaning up stale connection...".dimmed()
                     );
-                    let _ = fs::remove_file(&state_path);
+                    // That akon died without undoing its host changes.
+                    let left_behind = RecordedSession {
+                        supervisor: None,
+                        state: Some(state),
+                    };
+                    stop_recorded_session(&left_behind, &state_path).await;
                 }
                 (Some(_), true) => {
                     info!("Force flag set, disconnecting existing connection and resetting");
@@ -1996,6 +2041,43 @@ mod supervisor_tests {
                 clock: akon_core::vpn::f5::netwatch::SleepClock::new(),
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_waits_for_a_server_that_the_first_try_misses() {
+        let tries = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+
+        let reached = reach(
+            || async {
+                match tries.fetch_add(1, Ordering::SeqCst) {
+                    0 | 1 => Err("network is unreachable"),
+                    n => Ok(n),
+                }
+            },
+            REACH_PATIENCE,
+        )
+        .await;
+
+        assert_eq!(reached, Ok(2));
+        assert_eq!(started.elapsed(), 2 * REACH_GAP);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reaching_the_server_ends_with_the_patience() {
+        let tries = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let fail = || async {
+            tries.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>("network is unreachable")
+        };
+
+        assert!(reach(fail, REACH_PATIENCE).await.is_err());
+        assert_eq!(started.elapsed(), REACH_PATIENCE);
+        assert_eq!(tries.swap(0, Ordering::SeqCst), 6);
+
+        assert!(reach(fail, Duration::ZERO).await.is_err());
+        assert_eq!(tries.load(Ordering::SeqCst), 1, "`vpn on` fails at once");
     }
 
     /// Take the session over, so that the server ends akon's connection.

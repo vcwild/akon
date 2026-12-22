@@ -177,3 +177,24 @@ fn vpn_off_stops_an_akon_that_still_connects() {
     assert_eq!(report["running"], 0, "{report:#}");
     assert_eq!(report["tunnels"], 0, "{report:#}");
 }
+
+#[test]
+fn vpn_on_after_a_crash_undoes_what_the_dead_akon_left() {
+    let Some(report) = report("crash") else {
+        return;
+    };
+    assert_ne!(report["left_behind"], report["before"], "{report:#}");
+    assert_eq!(report["off_exit"], 0, "{report:#}");
+    assert_eq!(report["after"], report["before"], "{report:#}");
+}
+
+#[test]
+fn the_vpn_outlives_the_terminal_that_started_it() {
+    let Some(report) = report("hangup") else {
+        return;
+    };
+    assert_eq!(report["on_exit"], 0, "{report:#}");
+    assert_eq!(report["tunnels"], 1, "{report:#}");
+    assert_eq!(report["off_exit"], 0, "{report:#}");
+    assert_eq!(report["tunnels_after_off"], 0, "{report:#}");
+}
