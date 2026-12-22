@@ -7,37 +7,26 @@ use crate::config::VpnConfig;
 #[cfg(test)]
 use crate::config::VpnProtocol;
 use crate::error::{AkonError, ConfigError};
-use crate::vpn::reconnection::ReconnectionPolicy;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Complete TOML configuration structure
-///
-/// Contains both VPN configuration and reconnection policy settings
+/// The config file: the `[vpn]` table. akon ignores tables it no longer
+/// reads, such as `[reconnection]` from akon 2.x.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TomlConfig {
     /// VPN connection settings
     #[serde(rename = "vpn")]
     pub vpn_config: VpnConfig,
-
-    /// Reconnection policy settings (optional)
-    #[serde(rename = "reconnection", default)]
-    pub reconnection: Option<ReconnectionPolicy>,
 }
 
 impl TomlConfig {
     /// Create a new TOML configuration
-    pub fn new(vpn_config: VpnConfig, reconnection: Option<ReconnectionPolicy>) -> Self {
-        Self {
-            vpn_config,
-            reconnection,
-        }
+    pub fn new(vpn_config: VpnConfig) -> Self {
+        Self { vpn_config }
     }
 
     /// Load configuration from a TOML file
     pub fn from_file(path: &Path) -> Result<Self, AkonError> {
-        use tracing::{debug, info, warn};
-
         let contents = std::fs::read_to_string(path).map_err(|e| {
             AkonError::Config(ConfigError::IoError {
                 message: format!("Failed to read config file: {}", e),
@@ -49,27 +38,6 @@ impl TomlConfig {
                 message: format!("Failed to parse config file: {}", e),
             })
         })?;
-
-        // Validate reconnection policy if present
-        if let Some(ref policy) = config.reconnection {
-            debug!("Validating reconnection policy from config");
-
-            policy.validate().map_err(|e| {
-                warn!("Reconnection policy validation failed: {}", e);
-                AkonError::Config(ConfigError::ValidationError {
-                    message: format!("Invalid reconnection policy: {}", e),
-                })
-            })?;
-
-            info!(
-                "Loaded reconnection policy: consecutive_failures={}, health_check_interval={}s, endpoint={}",
-                policy.consecutive_failures_threshold,
-                policy.health_check_interval_secs,
-                policy.health_check_endpoint
-            );
-        } else {
-            debug!("No reconnection policy specified in config, defaults will be used if needed");
-        }
 
         Ok(config)
     }
@@ -103,11 +71,6 @@ impl TomlConfig {
     /// Get the VPN configuration
     pub fn vpn_config(&self) -> &VpnConfig {
         &self.vpn_config
-    }
-
-    /// Get the reconnection policy, or default if not configured
-    pub fn reconnection_policy(&self) -> Option<&ReconnectionPolicy> {
-        self.reconnection.as_ref()
     }
 }
 
@@ -214,13 +177,10 @@ pub fn save_config(config: &VpnConfig) -> Result<(), AkonError> {
     save_config_to_path(config, &config_path)
 }
 
-/// Save VPN configuration with reconnection policy to the default TOML file
-pub fn save_config_with_reconnection(
-    config: &VpnConfig,
-    reconnection: Option<&ReconnectionPolicy>,
-) -> Result<(), AkonError> {
+/// Save VPN configuration as the `[vpn]` table of the default TOML file
+pub fn save_complete_config(config: &VpnConfig) -> Result<(), AkonError> {
     let config_path = get_config_path()?;
-    save_complete_config_to_path(config, reconnection, &config_path)
+    save_complete_config_to_path(config, &config_path)
 }
 
 /// Save VPN configuration to a specific TOML file
@@ -250,10 +210,9 @@ pub fn save_config_to_path<P: AsRef<Path>>(config: &VpnConfig, path: P) -> Resul
     Ok(())
 }
 
-/// Save complete configuration (VPN + reconnection policy) to a specific TOML file
+/// Save VPN configuration as the `[vpn]` table of a specific TOML file
 pub fn save_complete_config_to_path<P: AsRef<Path>>(
     config: &VpnConfig,
-    reconnection: Option<&ReconnectionPolicy>,
     path: P,
 ) -> Result<(), AkonError> {
     use tracing::info;
@@ -262,15 +221,6 @@ pub fn save_complete_config_to_path<P: AsRef<Path>>(
     config
         .validate()
         .map_err(|e| AkonError::Config(ConfigError::ValidationError { message: e }))?;
-
-    // Validate reconnection policy if present
-    if let Some(policy) = reconnection {
-        policy.validate().map_err(|e| {
-            AkonError::Config(ConfigError::ValidationError {
-                message: format!("Invalid reconnection policy: {}", e),
-            })
-        })?;
-    }
 
     // Ensure config directory exists
     if let Some(parent) = path.as_ref().parent() {
@@ -282,7 +232,7 @@ pub fn save_complete_config_to_path<P: AsRef<Path>>(
     }
 
     // Create complete config structure
-    let complete_config = TomlConfig::new(config.clone(), reconnection.cloned());
+    let complete_config = TomlConfig::new(config.clone());
 
     // Serialize to TOML
     let toml_string = toml::to_string_pretty(&complete_config)?;
@@ -294,14 +244,7 @@ pub fn save_complete_config_to_path<P: AsRef<Path>>(
         })
     })?;
 
-    if reconnection.is_some() {
-        info!(
-            "Saved VPN configuration with reconnection policy to {:?}",
-            path.as_ref()
-        );
-    } else {
-        info!("Saved VPN configuration to {:?}", path.as_ref());
-    }
+    info!("Saved VPN configuration to {:?}", path.as_ref());
 
     Ok(())
 }

@@ -25,8 +25,8 @@ copyright = "2025, vcwild"
 license-file = ["LICENSE", "4"]
 extended-description = """\
 akon is a native, in-process command-line F5 BIG-IP SSL VPN client (pure Rust,
-no openconnect). It connects, configures the tunnel via netlink, and supports
-automatic reconnection and health checks. It runs as the user; only TUN/route
+no openconnect). It connects, configures the tunnel via netlink, and resumes
+the session when the tunnel connection dies. It runs as the user; only TUN/route
 setup needs CAP_NET_ADMIN (granted via `setcap cap_net_admin+ep`)."""
 section = "net"
 priority = "optional"

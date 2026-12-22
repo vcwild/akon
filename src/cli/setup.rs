@@ -55,8 +55,6 @@ pub fn run_setup() -> Result<(), AkonError> {
     let otp_secret = collect_otp_secret()?;
     let pin = collect_pin()?;
 
-    let reconnection_policy = collect_reconnection_config()?;
-
     // Validate configuration
     config.validate().map_err(|e| {
         AkonError::Config(akon_core::error::ConfigError::ValidationError {
@@ -75,8 +73,8 @@ pub fn run_setup() -> Result<(), AkonError> {
         "Saving configuration...".bright_white()
     );
 
-    // Save config to TOML file with reconnection policy
-    toml_config::save_config_with_reconnection(&config, reconnection_policy.as_ref())?;
+    // Save config to TOML file
+    toml_config::save_complete_config(&config)?;
 
     // Store PIN and OTP secret in keyring
     keyring::store_pin(&config.username, &pin)?;
@@ -174,104 +172,6 @@ fn collect_vpn_config() -> Result<VpnConfig, AkonError> {
         no_dtls,
         lazy_mode,
     })
-}
-
-/// Collect reconnection configuration interactively
-fn collect_reconnection_config(
-) -> Result<Option<akon_core::vpn::reconnection::ReconnectionPolicy>, AkonError> {
-    use akon_core::vpn::reconnection::ReconnectionPolicy;
-
-    println!();
-    println!("Reconnection Configuration (Optional):");
-    println!("-------------------------------------");
-    println!("Configure automatic reconnection when network interruptions occur.");
-    println!();
-
-    if !prompt_yes_no("Configure automatic reconnection?", true)? {
-        println!(
-            "{}",
-            "Skipping reconnection config - defaults will be used if needed.".dimmed()
-        );
-        return Ok(None);
-    }
-
-    println!();
-    println!("{}", "Basic Settings:".bright_white().bold());
-    println!();
-
-    // Health check endpoint (required for reconnection)
-    println!("Enter the health check endpoint (HTTP/HTTPS URL to verify connectivity)");
-    println!(
-        "{}",
-        "Example: https://vpn-gateway.example.com/health".dimmed()
-    );
-    let health_check_endpoint = prompt_required("Health Check Endpoint", "https://www.google.com")?;
-
-    // Validate URL
-    if !health_check_endpoint.starts_with("http://")
-        && !health_check_endpoint.starts_with("https://")
-    {
-        return Err(AkonError::Config(
-            akon_core::error::ConfigError::ValidationError {
-                message: "Health check endpoint must be an HTTP or HTTPS URL".to_string(),
-            },
-        ));
-    }
-
-    println!();
-    if !prompt_yes_no("Configure advanced reconnection settings?", false)? {
-        // Use defaults for everything else
-        let policy = ReconnectionPolicy {
-            consecutive_failures_threshold: 2,
-            health_check_interval_secs: 60,
-            health_check_endpoint,
-        };
-
-        policy.validate().map_err(|e| {
-            AkonError::Config(akon_core::error::ConfigError::ValidationError {
-                message: format!("Reconnection policy validation failed: {}", e),
-            })
-        })?;
-
-        return Ok(Some(policy));
-    }
-
-    println!();
-    println!("{}", "Advanced Settings:".bright_white().bold());
-    println!();
-
-    // Consecutive failures
-    println!("Number of consecutive health check failures before triggering reconnection (1-10)");
-    let consecutive_failures_str = prompt_optional("Consecutive Failures Threshold", "2")?;
-    let consecutive_failures_threshold = consecutive_failures_str.parse::<u32>().unwrap_or(2);
-
-    // Health check interval
-    println!();
-    println!("Health check interval in seconds (10-3600)");
-    let health_check_interval_str = prompt_optional("Health Check Interval (seconds)", "60")?;
-    let health_check_interval_secs = health_check_interval_str.parse::<u64>().unwrap_or(60);
-
-    let policy = ReconnectionPolicy {
-        consecutive_failures_threshold,
-        health_check_interval_secs,
-        health_check_endpoint,
-    };
-
-    // Validate the policy
-    policy.validate().map_err(|e| {
-        AkonError::Config(akon_core::error::ConfigError::ValidationError {
-            message: format!("Reconnection policy validation failed: {}", e),
-        })
-    })?;
-
-    println!();
-    println!(
-        "   {} {}",
-        "✓".bright_green(),
-        "Reconnection configuration validated".bright_green()
-    );
-
-    Ok(Some(policy))
 }
 
 /// Collect OTP secret interactively

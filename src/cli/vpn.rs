@@ -135,7 +135,6 @@ fn print_error_suggestions(error: &VpnError) {
 async fn run_vpn_on_native(
     config: &akon_core::config::VpnConfig,
     state_path: &std::path::Path,
-    reconnection: Option<akon_core::vpn::reconnection::ReconnectionPolicy>,
 ) -> Result<(), AkonError> {
     let mut stop = StopSignal::new()?;
     let secrets = read_login_secrets(&config.username).await?;
@@ -147,12 +146,10 @@ async fn run_vpn_on_native(
         "Ctrl-C".bright_cyan()
     );
 
-    // Supervise until a stop. Recovery always runs; the optional health check
-    // from the [reconnection] settings is one more trigger for it.
+    // Supervise until a stop.
     let outcome = native_supervise(
         config,
         state_path,
-        reconnection.as_ref(),
         &mut stop,
         &secrets,
         &mut backend,
@@ -413,8 +410,8 @@ use akon_core::vpn::f5::netwatch::NetChange;
 
 /// Supervise the session until a stop.
 ///
-/// A tunnel connection that is lost or stopped carrying traffic, an ended
-/// session or a failed health check starts recovery on the ladder. While the
+/// A tunnel connection that is lost or stopped carrying traffic, or an ended
+/// session, starts recovery on the ladder. While the
 /// physical network is down, recovery waits for it. When the network comes
 /// back after a fault, a sleep or with the tunnel connection's local address
 /// gone, recovery starts at once. The ladder resumes the session over a new
@@ -430,36 +427,14 @@ use akon_core::vpn::f5::netwatch::NetChange;
 async fn native_supervise(
     config: &akon_core::config::VpnConfig,
     state_path: &std::path::Path,
-    policy: Option<&akon_core::vpn::reconnection::ReconnectionPolicy>,
     stop: &mut StopSignal,
     secrets: &LoginSecrets,
     backend: &mut akon_core::vpn::f5::NativeF5Backend,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<akon_core::vpn::backend::LifecycleEvent>,
 ) -> Result<(), AkonError> {
     use akon_core::vpn::backend::LifecycleEvent;
-    use akon_core::vpn::health_check::HealthChecker;
     use akon_core::vpn::recovery::Ladder;
 
-    let checker = policy.and_then(|policy| {
-        let checker = HealthChecker::new(
-            policy.health_check_endpoint.clone(),
-            Duration::from_secs(10),
-        )
-        .ok();
-        if checker.is_none() {
-            warn!("invalid health-check endpoint; relying on lifecycle events only");
-        }
-        checker
-    });
-    let (health_every, threshold) = policy
-        .map(|policy| {
-            (
-                Duration::from_secs(policy.health_check_interval_secs.max(1)),
-                policy.consecutive_failures_threshold,
-            )
-        })
-        .unwrap_or((Duration::from_secs(3600), u32::MAX));
-    let mut health_failures = 0u32;
     let mut ladder = Ladder::new(std::time::Instant::now());
     let hurry = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
         .map_err(|e| {
@@ -494,7 +469,6 @@ async fn native_supervise(
         let trigger = tokio::select! {
             _ = sup.stop.recv() => return Ok(()),
             ev = sup.events.recv() => SuperviseTrigger::Event(ev),
-            _ = tokio::time::sleep(health_every) => SuperviseTrigger::HealthTick,
             change = sup.net.next() => SuperviseTrigger::Network(change),
             _ = sup.beat.tick() => {
                 sup.record.beat();
@@ -519,22 +493,6 @@ async fn native_supervise(
                 Some(LifecycleEvent::Disconnected { .. } | LifecycleEvent::Failed { .. }) | None,
             ) => "the session ended".to_string(),
             SuperviseTrigger::Event(Some(_)) => continue,
-            SuperviseTrigger::HealthTick => {
-                let Some(checker) = &checker else {
-                    continue;
-                };
-                if checker.check().await.is_success() {
-                    health_failures = 0;
-                    debug!("native health check OK");
-                    continue;
-                }
-                health_failures += 1;
-                warn!("native health check failed ({health_failures}/{threshold})");
-                if health_failures < threshold {
-                    continue;
-                }
-                "the health check failed".to_string()
-            }
             SuperviseTrigger::Network(NetChange::Down) => {
                 info!("the physical network is down; recovery waits for it");
                 sup.record.enter(Phase::WaitingForNetwork);
@@ -581,7 +539,6 @@ async fn native_supervise(
         }
         // A login brings a new tun, so watch the network for that one.
         sup.net = Network::watch(sup.backend);
-        health_failures = 0;
     }
 }
 
@@ -852,7 +809,6 @@ fn jitter() -> f64 {
 #[cfg(target_os = "linux")]
 enum SuperviseTrigger {
     Event(Option<akon_core::vpn::backend::LifecycleEvent>),
-    HealthTick,
     Network(NetChange),
 }
 
@@ -860,7 +816,6 @@ enum SuperviseTrigger {
 async fn run_vpn_on_native(
     _config: &akon_core::config::VpnConfig,
     _state_path: &std::path::Path,
-    _reconnection: Option<akon_core::vpn::reconnection::ReconnectionPolicy>,
 ) -> Result<(), AkonError> {
     Err(AkonError::Vpn(VpnError::ConnectionFailed {
         reason: "the native F5 backend is only supported on Linux".to_string(),
@@ -975,22 +930,20 @@ pub async fn run_vpn_on(force: bool, foreground: bool) -> Result<(), AkonError> 
     // Load configuration and connect via the native backend.
     let config_path = get_config_path()?;
     let toml_config = TomlConfig::from_file(&config_path)?;
-    let reconnection_policy = toml_config.reconnection.clone();
     let config = toml_config.vpn_config;
     info!("Loaded configuration for server: {}", config.server);
 
     let result = if !foreground {
         #[cfg(target_os = "linux")]
         {
-            crate::cli::background::run_vpn_on_background(&config, &state_path, reconnection_policy)
-                .await
+            crate::cli::background::run_vpn_on_background(&config, &state_path).await
         }
         #[cfg(not(target_os = "linux"))]
         {
-            run_vpn_on_native(&config, &state_path, reconnection_policy).await
+            run_vpn_on_native(&config, &state_path).await
         }
     } else {
-        run_vpn_on_native(&config, &state_path, reconnection_policy).await
+        run_vpn_on_native(&config, &state_path).await
     };
 
     if let Err(e) = result {

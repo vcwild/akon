@@ -133,7 +133,7 @@ impl<B: VpnBackend> TestHarness<B> {
     /// After connecting, the harness polls the scenario's [`NetworkActor`] for
     /// the derived budget, synthesizing `HealthDegraded`/`Reconnecting`/
     /// `Connected` transitions when reachability changes — modelling how the
-    /// health checker + reconnection logic would react, without any real
+    /// liveness timers and the recovery ladder would react, without any real
     /// network. Finally, if the scenario asks to disconnect, the backend is
     /// torn down.
     pub async fn run(&mut self, scenario: Scenario) -> Timeline {

@@ -25,7 +25,7 @@ A CLI for managing VPN connections with automatic TOTP (Time-based One-Time Pass
 - **Automatic Reconnection**: When the tunnel connection drops, akon resumes the same session over a new connection. It logs in again only when the server refuses the resume
 - **Guaranteed host restore**: `akon vpn off` reconciles every networking change
   (tun, routes, rp_filter, DNS) from a persisted plan — even after a crash.
-- **Health Monitoring**: Periodic health checks detect silent VPN failures
+- **Dead tunnel detection**: Unacknowledged data and server silence reveal a dead tunnel connection, with no probe traffic
 - **Fast & Lightweight**: written in Rust, dependency-light (no external VPN binary)
 
 ## Table of Contents
@@ -157,7 +157,7 @@ akon vpn on
 3. Generates current TOTP token
 4. Connects natively over TLS (auth → config → PPP), configures the TUN device
    and routes via netlink
-5. Carries the data plane and supervises health/reconnection in-process
+5. Carries the data plane and recovers a dead tunnel in-process
 6. Reports IP address when connected (stays running until Ctrl-C or `akon vpn off`)
 
 ### 3. Check Status
@@ -247,12 +247,11 @@ akon is a **native, in-process F5 BIG-IP SSL VPN client** — there is no
 (auth → XML config → `/myvpn` tunnel upgrade → PPP LCP/IPCP), configures the TUN
 device and routes **in-process via netlink**, applies DNS on `systemd-resolved`
 systems (Fedora/Ubuntu, with `resolvconf`/`resolv.conf` fallbacks), and
-supervises health/reconnection in-process (honoring the `[reconnection]`
-settings). It runs as your user with a `cap_net_admin+ep` file capability — no
+recovers a dead tunnel in-process. It runs as your user with a `cap_net_admin+ep` file capability — no
 `sudo`. It is Linux-only.
 
-> Migrating from an older akon? Drop any `native_backend = ...` line from your
-> config (it is ignored now), ensure the binary has the capability
+> Migrating from an older akon? Drop any `native_backend = ...` line and any
+> `[reconnection]` table from your config (akon ignores both now), ensure the binary has the capability
 > (`sudo setcap cap_net_admin+ep "$(command -v akon)"`, or just re-run
 > `make install`), and stop installing `openconnect`.
 
@@ -342,25 +341,6 @@ akon notices a dead tunnel connection and resumes the session, so most drops nee
 
 akon also follows the physical network through rtnetlink. While the network is down, recovery waits. When it comes back, akon puts back the route that keeps the tunnel traffic off the tunnel, then resumes at once if a fault waited for the network, the host slept, or the address the tunnel connection used is gone.
 
-#### Additional configuration for reconnection
-
-Add a `[reconnection]` section to your config to enable automatic reconnection:
-
-```toml
-[vpn]
-server = "vpn.example.com"
-username = "your.username"
-protocol = "f5"
-
-[reconnection]
-# Required: HTTP/HTTPS endpoint to check connectivity
-health_check_endpoint = "https://your-internal-server.example.com/"
-
-# Optional: health check settings, with their defaults
-consecutive_failures_threshold = 1  # Health check failures before reconnection
-health_check_interval_secs = 10     # How often to check health
-```
-
 Recovery timing is built in: akon resumes the session first, logs in again only when the server refuses the resume, and stops after 15 failed attempts in a row.
 
 ## Why "akon"?
@@ -412,15 +392,7 @@ flowchart TB
     Monitor -->|Connected Event| State[Update State<br/>/tmp/akon_vpn_state.json]
     State --> Success[✓ VPN Connected<br/>IP Assigned]
 
-    Success -.->|periodic checks| Health[🏥 Health Check<br/>HTTP Probe]
-    Health -->|HTTP GET| Endpoint[Internal Endpoint<br/>Connectivity Test]
-
-    Endpoint -->|Success| Continue[Continue Monitoring]
-    Endpoint -->|Failure| Threshold{Consecutive<br/>Failures ≥ threshold?}
-
-    Threshold -->|No| Continue
-    Threshold -->|Yes| Reconnect[🔄 Recovery<br/>resume, then login]
-    Parser -.->|unacknowledged 3s<br/>silent 65s| Reconnect
+    Parser -.->|unacknowledged 3s<br/>silent 65s| Reconnect[🔄 Recovery<br/>resume, then login]
 
     Monitor -.->|rtnetlink| NM[📶 Network Events<br/>link, address, route]
     NM -.->|network back after<br/>a fault or a sleep| Reconnect
@@ -438,10 +410,6 @@ flowchart TB
     style Monitor fill:#2c3e50,stroke:#1c2833,stroke-width:3px,color:#fff
     style State fill:#34495e,stroke:#2c3e50,stroke-width:2px,color:#fff
     style Success fill:#27ae60,stroke:#229954,stroke-width:4px,color:#fff
-    style Health fill:#9b59b6,stroke:#8e44ad,stroke-width:3px,color:#fff
-    style Endpoint fill:#3498db,stroke:#2980b9,stroke-width:2px,color:#fff
-    style Continue fill:#16a085,stroke:#138d75,stroke-width:2px,color:#fff
-    style Threshold fill:#e67e22,stroke:#d35400,stroke-width:3px,color:#fff
     style Reconnect fill:#e74c3c,stroke:#c0392b,stroke-width:4px,color:#fff
     style NM fill:#9b59b6,stroke:#8e44ad,stroke-width:2px,color:#fff
 
@@ -456,14 +424,8 @@ flowchart TB
     linkStyle 8 stroke:#34495e,stroke-width:2px
     linkStyle 9 stroke:#27ae60,stroke-width:3px
     linkStyle 10 stroke:#9b59b6,stroke-width:2px,stroke-dasharray: 5 5
-    linkStyle 11 stroke:#3498db,stroke-width:2px
-    linkStyle 12 stroke:#16a085,stroke-width:2px
-    linkStyle 13 stroke:#e67e22,stroke-width:2px
-    linkStyle 14 stroke:#16a085,stroke-width:2px
-    linkStyle 15 stroke:#e74c3c,stroke-width:3px
-    linkStyle 16 stroke:#9b59b6,stroke-width:2px,stroke-dasharray: 5 5
-    linkStyle 17 stroke:#9b59b6,stroke-width:2px,stroke-dasharray: 5 5
-    linkStyle 18 stroke:#e74c3c,stroke-width:3px
+    linkStyle 11 stroke:#9b59b6,stroke-width:2px,stroke-dasharray: 5 5
+    linkStyle 12 stroke:#e74c3c,stroke-width:3px
 ```
 
 **Key Components:**
@@ -474,9 +436,8 @@ flowchart TB
 4. **[Native F5 backend](./akon-core/src/vpn/f5)**: pure-Rust F5 client — framing, PPP, auth, config, HTTP, TLS transport, and orchestration (`backend.rs`)
 5. **[netlink](./akon-core/src/vpn/f5/netlink.rs)** & **[TUN](./akon-core/src/vpn/f5/tun.rs)**: in-process link/address/route setup and the real TUN device
 6. **[Host teardown](./akon-core/src/vpn/f5/teardown.rs)**: persisted plan + idempotent reconciler used by `vpn off`
-7. **[Health Monitoring](./akon-core/src/vpn/health_check.rs)**: Periodic endpoint checks for silent failures
-8. **[Recovery](./akon-core/src/vpn/recovery.rs)**: The resume and login ladder, its retry gaps and the stop after 15 failed attempts
-9. **[Liveness](./akon-core/src/vpn/f5/liveness.rs)**: The timers that catch a connection that stopped carrying traffic, from unacknowledged data and server silence
+7. **[Recovery](./akon-core/src/vpn/recovery.rs)**: The resume and login ladder, its retry gaps and the stop after 15 failed attempts
+8. **[Liveness](./akon-core/src/vpn/f5/liveness.rs)**: The timers that catch a connection that stopped carrying traffic, from unacknowledged data and server silence
 
 ### Logging
 

@@ -27,7 +27,6 @@
 mod imp {
     use akon_core::config::VpnConfig;
     use akon_core::error::{AkonError, VpnError};
-    use akon_core::vpn::reconnection::ReconnectionPolicy;
     use colored::Colorize;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -53,7 +52,6 @@ mod imp {
     pub async fn run_vpn_on_background(
         config: &VpnConfig,
         state_path: &Path,
-        _reconnection: Option<ReconnectionPolicy>,
     ) -> Result<(), AkonError> {
         // A temp file the child writes to once Connected (or on failure).
         // Format on success: "OK\t<ip>\t<device>"
@@ -91,7 +89,7 @@ mod imp {
             })
         })?;
 
-        // Build the child argv. Pass reconnection serialised if present.
+        // Build the child argv.
         let mut child_cmd = std::process::Command::new(&exe);
         child_cmd
             .args(["vpn", "on", "--foreground"])

@@ -68,7 +68,7 @@ impl VpnServerActor {
     /// Script: connect successfully, stay up, then the link silently drops.
     ///
     /// This emits the connect sequence followed by `HealthDegraded`, modelling
-    /// a silent tunnel death that the health checker would observe.
+    /// a silent tunnel death that the liveness timers would observe.
     pub fn connect_then_drop(ip: IpAddr, device: &str) -> Self {
         Self::script(vec![
             ServerStep::Emit(LifecycleEvent::Connecting),
