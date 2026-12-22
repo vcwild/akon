@@ -55,7 +55,8 @@ enum AckCheck {
 /// Tracks how long sent data has waited for an acknowledgement.
 #[derive(Debug, Default)]
 struct AckWatch {
-    /// When the current stretch of unacknowledged data began.
+    /// Since when the waiting data has gone without an acknowledgement, at the
+    /// latest: the first send, or the check that last saw one arrive.
     busy_since: Option<Instant>,
 }
 
@@ -82,10 +83,12 @@ impl AckWatch {
             self.disarm();
             return AckCheck::Idle;
         }
-        // An idle connection's last acknowledgement can be minutes old, so the
-        // wait counts from the first send of this stretch at the earliest.
-        let waited = state.since_last_ack.min(now - since);
-        if waited >= ACK_STALL {
+        let waited = now - since;
+        if state.since_last_ack < waited {
+            // An acknowledgement arrived since then. The data that waits now may
+            // be newer than it, so its wait counts from this check.
+            self.busy_since = Some(now);
+        } else if waited >= ACK_STALL {
             self.disarm();
             return AckCheck::Stalled(waited);
         }
@@ -341,13 +344,40 @@ mod tests {
             ));
         }
 
-        assert!(matches!(
-            ack.check(start + secs(62), waiting(10, secs(2))),
-            AckCheck::Again(_)
-        ));
+        // The last acknowledgement arrives at 60 s.
+        for at in 60..63 {
+            assert!(matches!(
+                ack.check(start + secs(at), waiting(10, secs(at - 60))),
+                AckCheck::Again(_)
+            ));
+        }
         assert_eq!(
             ack.check(start + secs(63), waiting(10, secs(3))),
             AckCheck::Stalled(secs(3))
+        );
+    }
+
+    #[test]
+    fn a_send_long_after_the_last_acknowledgement_gets_its_own_three_seconds() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let mut ack = AckWatch::default();
+        ack.arm(start);
+        // The first frame is acknowledged after 1 ms. The next goes out at
+        // 900 ms and is acknowledged at 3200 ms, 2.3 s later. Each check comes
+        // 5 ms late.
+        for at in 1..=3 {
+            assert!(
+                matches!(
+                    ack.check(start + secs(at) + ms(5), waiting(1, secs(at) + ms(4))),
+                    AckCheck::Again(_)
+                ),
+                "suspect at {at} s"
+            );
+        }
+        assert_eq!(
+            ack.check(start + secs(4) + ms(5), waiting(0, ms(805))),
+            AckCheck::Idle
         );
     }
 
