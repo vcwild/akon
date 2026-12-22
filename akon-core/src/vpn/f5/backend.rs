@@ -388,8 +388,17 @@ impl VpnBackend for NativeF5Backend {
             };
             let handshake = tokio::select! {
                 done = handshake => done,
-                // A stop came first. Nothing on the host has changed yet.
+                // A stop came first. Nothing on the host has changed yet, but
+                // the server may already hold a session.
                 _ = shutdown.notified() => {
+                    let (cookie, abandon) = {
+                        let g = shared.lock().expect("poisoned");
+                        (g.logout_cookie.clone(), g.abandon)
+                    };
+                    if let Some(cookie) = cookie {
+                        let factory = conn.factory.take().map(Arc::from);
+                        close_session(None, factory, &host, &cookie, !abandon).await;
+                    }
                     let _ = tokio::task::spawn_blocking(move || drop(tun)).await;
                     shared.lock().expect("poisoned").alive = false;
                     let _ = tx.send(LifecycleEvent::Disconnected {
@@ -769,6 +778,7 @@ async fn run_handshake(
     // --- 1. Authenticate ---
     let _ = tx.send(LifecycleEvent::Authenticating);
     let cookie_header = authenticate(conn, host, credentials).await?;
+    shared.lock().expect("poisoned").logout_cookie = Some(cookie_header.clone());
     let _ = tx.send(LifecycleEvent::SessionEstablished);
 
     // --- 2. Fetch config ---
@@ -802,7 +812,6 @@ async fn run_handshake(
         let mut g = shared.lock().expect("poisoned");
         g.alive = true;
         g.handle = Some(ConnectionHandle(HANDLE_SEQ.fetch_add(1, Ordering::SeqCst)));
-        g.logout_cookie = Some(cookie_header.clone());
         g.dns = tun_config.dns.clone();
     }
 
@@ -1771,6 +1780,62 @@ mod tests {
             .await
             .expect("the echo arrives through the tunnel");
         }
+    }
+
+    /// Serves the login, never answers the first request after it, and serves
+    /// everything after that.
+    #[cfg(feature = "test-actors")]
+    struct StallsAfterLogin {
+        inner: crate::vpn::testkit::f5_server_actor::ActorFactory,
+        connections: std::sync::atomic::AtomicU32,
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[async_trait::async_trait]
+    impl TransportFactory for StallsAfterLogin {
+        async fn connect(&self) -> std::io::Result<Box<dyn Transport>> {
+            // The login takes three: the redirect, the form and the answer.
+            if self.connections.fetch_add(1, Ordering::SeqCst) == 3 {
+                std::future::pending::<()>().await;
+            }
+            self.inner.connect().await
+        }
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_handshake_logs_out_at_once() {
+        use crate::vpn::backend::{Credentials, DisconnectReason};
+        use crate::vpn::testkit::f5_server_actor::{ActorFactory, F5ServerActor, F5ServerScript};
+        use crate::vpn::testkit::fake_tun::FakeTun;
+
+        let actor = Arc::new(F5ServerActor::new(F5ServerScript::default()));
+        let mut backend = NativeF5Backend::with_factory_and_parts(
+            Box::new(StallsAfterLogin {
+                inner: ActorFactory::new(Arc::clone(&actor)),
+                connections: Default::default(),
+            }),
+            Box::new(FakeTun::new().0),
+            Box::new(NoopDns),
+            "vpn.example.com",
+        );
+        let mut events = backend
+            .connect(Credentials::new("tester", "1234567890"))
+            .unwrap();
+        while events.recv().await.unwrap() != LifecycleEvent::SessionEstablished {}
+        let started = tokio::time::Instant::now();
+
+        backend.disconnect().unwrap();
+
+        let end = loop {
+            match events.recv().await.expect("the session reports its end") {
+                LifecycleEvent::Disconnected { reason } => break reason,
+                other => assert!(!matches!(other, LifecycleEvent::Connected { .. })),
+            }
+        };
+        assert_eq!(end, DisconnectReason::UserRequested);
+        assert_eq!(actor.logouts(), 1, "the server keeps no session");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[cfg(feature = "test-actors")]

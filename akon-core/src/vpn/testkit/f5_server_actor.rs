@@ -107,6 +107,8 @@ pub struct F5ServerActor {
     script: F5ServerScript,
     /// How many `/myvpn` upgrades this session has answered.
     upgrades: std::sync::atomic::AtomicU32,
+    /// How many logout requests carried the session cookie.
+    logouts: std::sync::atomic::AtomicU32,
     /// Ends the tunnel that serves the session when a resume takes it over.
     takeover: tokio::sync::Notify,
 }
@@ -117,6 +119,7 @@ impl F5ServerActor {
         Self {
             script,
             upgrades: std::sync::atomic::AtomicU32::new(0),
+            logouts: std::sync::atomic::AtomicU32::new(0),
             takeover: tokio::sync::Notify::new(),
         }
     }
@@ -124,6 +127,11 @@ impl F5ServerActor {
     /// How many `/myvpn` upgrades this session has answered.
     pub fn upgrades(&self) -> u32 {
         self.upgrades.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many logout requests carried the session cookie.
+    pub fn logouts(&self) -> u32 {
+        self.logouts.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Run the full server session over `transport` until the tunnel is up and
@@ -200,6 +208,10 @@ impl F5ServerActor {
         } else if path.contains("connect.php3") {
             self.respond_close(transport, 200, &[], self.options_xml().as_bytes())
                 .await;
+        } else if path.contains("hangup.php3") && has_cookie {
+            self.logouts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.respond_close(transport, 200, &[], b"").await;
         } else if !has_cookie {
             // Initial GET with no session cookie: redirect to the logon page and
             // set an intermediate (insufficient) MRHSession cookie — exactly the
