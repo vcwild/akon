@@ -329,18 +329,32 @@ pub async fn read_response<T: Transport + ?Sized>(
     // Bytes past the body belong to the next protocol phase. Never discard
     // them: on a real TLS stream they carry the first PPP frame.
     let mut leftover = Vec::new();
+    // Only the status and the head of a refusal matter, so its body may be cut.
+    let refusal = !(200..300).contains(&status);
     match content_length {
         Some(len) if !is_chunked => {
             if len > MAX_BODY {
                 return Err(too_large(MAX_BODY));
             }
             while body.len() < len {
-                read_more(transport, &mut body, MAX_BODY).await?;
+                match read_more(transport, &mut body, MAX_BODY).await {
+                    Err(_) if refusal => {
+                        wants_close = true;
+                        break;
+                    }
+                    more => more?,
+                }
             }
-            leftover = body.split_off(len);
+            leftover = body.split_off(len.min(body.len()));
         }
         _ if is_upgrade || !body_carrying_status(status) => leftover = std::mem::take(&mut body),
-        _ if is_chunked => (body, leftover) = read_chunks(transport, body).await?,
+        _ if is_chunked => match read_chunks(transport, body).await {
+            Err(_) if refusal => {
+                wants_close = true;
+                body = Vec::new();
+            }
+            chunks => (body, leftover) = chunks?,
+        },
         // No Content-Length and not chunked: the body runs until the server
         // closes the connection (common for HTTP/1.0-style F5 login pages). Read
         // to EOF and treat the close as the end of the body, not an error.
@@ -555,6 +569,21 @@ mod tests {
 
         assert_eq!(response.body, b"<LAN0></LAN0>");
         assert_eq!(response.leftover, b"HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_counts_although_its_body_is_cut() {
+        for framing in ["Content-Length: 500", "Transfer-Encoding: chunked"] {
+            let (mut client, mut server) = MemoryTransport::pair();
+            let answer = format!("HTTP/1.1 503 Busy\r\n{framing}\r\n\r\nshort");
+            server.send(answer.as_bytes()).await.unwrap();
+            drop(server);
+
+            let response = read_response(&mut client).await.unwrap();
+
+            assert_eq!(response.status, 503, "{framing}");
+            assert!(response.wants_close, "{framing}");
+        }
     }
 
     #[tokio::test]

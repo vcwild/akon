@@ -51,6 +51,9 @@ pub struct F5ServerScript {
     pub poll_every: Option<std::time::Duration>,
     /// Answer every login page with HTTP 503, as a server that still starts.
     pub starting: bool,
+    /// How many notice pages to show before the login form. Each has one hidden
+    /// field and asks for nothing.
+    pub notices: u32,
 }
 
 impl Default for F5ServerScript {
@@ -65,6 +68,7 @@ impl Default for F5ServerScript {
             realistic: false,
             poll_every: None,
             starting: false,
+            notices: 0,
         }
     }
 }
@@ -124,6 +128,8 @@ pub struct F5ServerActor {
     script: F5ServerScript,
     /// How many `/myvpn` upgrades this session has answered.
     upgrades: std::sync::atomic::AtomicU32,
+    /// How many notice pages were shown.
+    noticed: std::sync::atomic::AtomicU32,
     /// How many times a client submitted credentials.
     submissions: std::sync::atomic::AtomicU32,
     /// How many logout requests carried the session cookie.
@@ -140,6 +146,7 @@ impl F5ServerActor {
         Self {
             script,
             upgrades: std::sync::atomic::AtomicU32::new(0),
+            noticed: std::sync::atomic::AtomicU32::new(0),
             submissions: std::sync::atomic::AtomicU32::new(0),
             logouts: std::sync::atomic::AtomicU32::new(0),
             open: std::sync::atomic::AtomicU32::new(0),
@@ -227,7 +234,18 @@ impl F5ServerActor {
             return true; // session done
         }
 
-        if method == "POST" {
+        let next_page = has_cookie && (method == "POST" || path.contains("my.logon"));
+        if next_page && self.noticed.load(std::sync::atomic::Ordering::SeqCst) < self.script.notices
+        {
+            self.noticed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.respond_close(transport, 200, &[], NOTICE_HTML.as_bytes())
+                .await;
+        } else if method == "POST" && !String::from_utf8_lossy(&request).contains("password=") {
+            // The last notice is confirmed.
+            self.respond_close(transport, 200, &[], login_form_html().as_bytes())
+                .await;
+        } else if method == "POST" {
             // Credential POST: succeed (set both session cookies) or re-serve form.
             self.submissions
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -776,6 +794,9 @@ fn is_ppp_ip_frame(frame: &[u8]) -> bool {
     };
     matches!(proto, 0x0021 | 0x0057)
 }
+
+const NOTICE_HTML: &str = "<html><body><form id=\"auth_form\" method=\"post\" \
+action=\"/my.policy\"><input type=\"hidden\" name=\"choice\" value=\"1\"/></form></body></html>";
 
 fn login_form_html() -> String {
     "<html><body><form id=\"auth_form\" method=\"post\" action=\"/my.policy\">\

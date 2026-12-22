@@ -626,9 +626,9 @@ async fn authenticate(
     let mut pending_post: Option<String> = None;
     // Number of HTML forms we have actually parsed (openconnect's form_order).
     let mut form_order = 0u32;
-    // The form that was filled in last: where it went, and its field names.
+    // The password form that was filled in last: where it went, and its field
+    // names.
     let mut submitted: Option<(String, Vec<String>)> = None;
-    let mut sent_password = false;
 
     // Generous bound: redirect chains + multi-step auth still terminate.
     for _step in 0..16 {
@@ -676,7 +676,7 @@ async fn authenticate(
         let form = match F5AuthForm::parse(&html) {
             Some(f) => f,
             // Only an answer to the password says something about it.
-            None if !sent_password || resp.status >= 500 => {
+            None if submitted.is_none() || resp.status >= 500 => {
                 return Err(F5Error::LoginUnavailable(format!(
                     "no login form found (HTTP {}); the server may be starting, or present a \
                      SAML/JS login not yet supported",
@@ -713,16 +713,18 @@ async fn authenticate(
             resolve_target(&next_path, &form.action)
         };
         // The server asks for the same again when it rejects the credentials. A
-        // second try with them can only lock the account.
-        let names = form.fields.iter().map(|field| field.name.clone()).collect();
-        let this = Some((next_path.clone(), names));
-        if submitted == this {
-            return Err(F5Error::AuthFailed(
-                "the server asked for the same credentials again".into(),
-            ));
+        // second try with them can only lock the account. Pages without a
+        // password, such as a notice to confirm, may look alike.
+        if form.fields.iter().any(|field| field.is_password()) {
+            let names = form.fields.iter().map(|field| field.name.clone()).collect();
+            let this = Some((next_path.clone(), names));
+            if submitted == this {
+                return Err(F5Error::AuthFailed(
+                    "the server asked for the same credentials again".into(),
+                ));
+            }
+            submitted = this;
         }
-        submitted = this;
-        sent_password |= form.fields.iter().any(|field| field.is_password());
         pending_post = Some(body);
     }
 
@@ -1864,6 +1866,20 @@ mod tests {
 
         assert_eq!(kind, FailureKind::Authentication);
         assert_eq!(actor.submissions(), 1, "a repeat can lock the account");
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn pages_that_look_alike_before_the_password_are_no_rejection() {
+        use crate::vpn::testkit::f5_server_actor::F5ServerScript;
+
+        let session = TestSession::connect(F5ServerScript {
+            notices: 3,
+            ..F5ServerScript::default()
+        })
+        .await;
+
+        assert_eq!(session.actor.submissions(), 1);
     }
 
     #[cfg(feature = "test-actors")]
