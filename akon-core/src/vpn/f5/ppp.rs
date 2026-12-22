@@ -139,7 +139,8 @@ pub struct NcpPacket {
     pub code: u8,
     /// NCP identifier, used to match requests with replies.
     pub id: u8,
-    /// The TLV options carried by the packet.
+    /// The TLV options of a Configure packet. For any other code, the raw body
+    /// as [`raw_payload_options`] holds it.
     pub options: Vec<NcpOption>,
 }
 
@@ -154,6 +155,12 @@ impl NcpPacket {
 // Build / parse
 // ---------------------------------------------------------------------------
 
+/// Whether the body of a packet with this code is a list of TLV options. Only
+/// the Configure packets carry options. Every other body is raw bytes.
+fn has_options(code: u8) -> bool {
+    (CONFREQ..=CONFREJ).contains(&code)
+}
+
 /// Encode just the NCP body (`code id length <options>`) of a packet.
 fn encode_ncp_body(pkt: &NcpPacket) -> Vec<u8> {
     let mut body = Vec::with_capacity(8);
@@ -164,11 +171,13 @@ fn encode_ncp_body(pkt: &NcpPacket) -> Vec<u8> {
     body.push(0);
 
     for opt in &pkt.options {
-        // TLV length includes the 2-byte type+len header.
-        let tlv_len = opt.data.len() + 2;
-        debug_assert!(tlv_len <= u8::MAX as usize, "option too long");
         body.push(opt.tag);
-        body.push(tlv_len as u8);
+        if has_options(pkt.code) {
+            // TLV length includes the 2-byte type+len header.
+            let tlv_len = opt.data.len() + 2;
+            debug_assert!(tlv_len <= u8::MAX as usize, "option too long");
+            body.push(tlv_len as u8);
+        }
         body.extend_from_slice(&opt.data);
     }
 
@@ -248,6 +257,15 @@ pub fn parse_ppp_frame(frame: &[u8]) -> Result<NcpPacket, F5Error> {
             "NCP length {declared} exceeds available {} bytes",
             body.len()
         )));
+    }
+
+    if !has_options(code) {
+        return Ok(NcpPacket {
+            proto,
+            code,
+            id,
+            options: raw_payload_options(&body[4..declared]),
+        });
     }
 
     // Options span the declared length minus the 4-byte NCP header.
@@ -342,10 +360,6 @@ pub fn lcp_echo_reply(id: u8, magic: u32, data: &[u8]) -> NcpPacket {
         proto: PPP_LCP,
         code: ECHOREP,
         id,
-        // Echo data is carried as a single opaque blob; model it as a raw
-        // "option" with tag 0 so build/parse round-trips losslessly is not
-        // required here — echo bodies are not TLVs, so we store the payload
-        // directly via a synthetic representation below.
         options: raw_payload_options(&payload),
     }
 }
@@ -381,10 +395,8 @@ pub fn lcp_terminate_request(id: u8) -> NcpPacket {
 /// Echo/Terminate bodies are *not* TLV-structured. To keep a single
 /// [`NcpPacket`] representation we carry such an opaque payload as one synthetic
 /// "option" whose `tag` is the first payload byte and whose `data` is the rest.
-/// When re-encoded, the TLV `len` byte spans the whole remaining body, so the
-/// payload round-trips byte-for-byte through [`build_ncp_frame`] /
-/// [`parse_ppp_frame`] (reconstructed by [`echo_data`]). The peer only reads
-/// `code`/`id` for DPD purposes, so the exact framing of the data is immaterial.
+/// [`build_ncp_frame`] and [`parse_ppp_frame`] treat it as raw bytes, with no
+/// length byte, and [`echo_data`] puts it back together.
 fn raw_payload_options(payload: &[u8]) -> Vec<NcpOption> {
     if payload.is_empty() {
         return Vec::new();
@@ -630,9 +642,11 @@ impl PppNegotiator {
                 }
             }
             ECHOREQ => {
-                // DPD: reply with Echo-Reply carrying the same data.
-                let data = echo_data(pkt);
-                let reply = lcp_echo_reply(pkt.id, self.magic, &data);
+                // DPD: reply with our magic number in place of theirs, then
+                // the same data.
+                let body = echo_data(pkt);
+                let data = body.get(4..).unwrap_or_default();
+                let reply = lcp_echo_reply(pkt.id, self.magic, data);
                 out.push(build_ncp_frame(&reply));
             }
             TERMREQ => {
@@ -748,11 +762,11 @@ impl PppNegotiator {
     }
 }
 
-/// Extract the echoed data from an LCP Echo-Request packet.
+/// The body of an LCP Echo packet: the sender's magic number, then any data.
 ///
-/// Echo bodies are not TLV-structured; our parser nonetheless stores the raw
-/// remainder as a single synthetic option (tag = first body byte, data =
-/// rest). Reconstruct the original byte run from that representation.
+/// Echo bodies are not TLV-structured; our parser stores the raw remainder as a
+/// single synthetic option (tag = first body byte, data = rest). Reconstruct
+/// the original byte run from that representation.
 fn echo_data(pkt: &NcpPacket) -> Vec<u8> {
     let mut data = Vec::new();
     if let Some(opt) = pkt.options.first() {
@@ -1227,7 +1241,7 @@ mod tests {
         let mut neg = PppNegotiator::new();
         let _ = neg.start();
 
-        // Build an LCP Echo-Request with some opaque data after magic.
+        // Build an LCP Echo-Request with the peer's magic, then opaque data.
         let echo_payload = [0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03];
         let req = NcpPacket {
             proto: PPP_LCP,
@@ -1245,10 +1259,30 @@ mod tests {
         // The reply carries our magic followed by the echoed data.
         let body = echo_data(&reply);
         let mut expected = DEFAULT_MAGIC.to_be_bytes().to_vec();
-        expected.extend_from_slice(&echo_payload);
+        expected.extend_from_slice(&echo_payload[4..]);
         assert_eq!(body, expected);
         // No phase change from a DPD echo.
         assert_eq!(neg.phase(), PppPhase::EstablishLcp);
+    }
+
+    #[test]
+    fn an_echo_reply_holds_the_magic_number_with_no_option_length() {
+        assert_eq!(
+            build_ncp_frame(&lcp_echo_reply(7, 0x1234_5678, &[])),
+            [0xff, 0x03, 0xc0, 0x21, ECHOREP, 7, 0, 8, 0x12, 0x34, 0x56, 0x78]
+        );
+    }
+
+    #[test]
+    fn a_long_echo_request_is_answered() {
+        // A body too long for one option used to overflow the option length.
+        let mut request = vec![0xff, 0x03, 0xc0, 0x21, ECHOREQ, 0, 1, 4];
+        request.extend([0, 252]);
+        request.extend([0; 254]);
+
+        let answers = PppNegotiator::new().on_frame(&request).unwrap();
+
+        assert_eq!(answers[0].len(), request.len());
     }
 
     #[test]
