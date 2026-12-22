@@ -3,7 +3,7 @@
 All notable changes to akon are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
-## [3.0.0] — 2026-12-22
+## [3.0.0] — 2026-12-23
 
 akon now recovers a frozen tunnel by itself, usually within a few seconds.
 `--force` is no longer necessary. This release removes config keys, so read the
@@ -61,7 +61,8 @@ wording and exit codes in the breaking changes below.
   usually in about 30 ms. The tun device, the routes and DNS stay in place.
   akon logs in again only when the server refuses the resume. The gap between
   logins starts at 35 s and doubles up to 5 minutes. akon stops after 15 failed
-  attempts in a row.
+  attempts in a row. When the server ends a tunnel, akon resumes at once. A
+  server does so 30 s after a resume took over a tunnel that it still held.
 - **Network watch.** akon follows the physical network through rtnetlink.
   While the network is down, recovery waits. When the network comes back, akon
   restores the route to the VPN server. Then it resumes at once after a fault,
@@ -108,6 +109,23 @@ wording and exit codes in the breaking changes below.
   end. They now end it at once.
 - **Reused PID.** `akon vpn off` could stop another program that had the PID of
   an akon that died.
+- **Closed terminal.** The VPN stopped when `akon vpn on` was the terminal's own
+  command and the terminal closed.
+- **Crash.** `akon vpn on` left the host changes of an akon that died in place.
+  It now undoes them first.
+- **Rejected credentials.** akon sent the same rejected credentials up to 15
+  times, which can lock an account. It now sends them once.
+- **Server restart.** A server that answers HTTP 503 while it starts no longer
+  counts as rejected credentials.
+- **Full disk.** The VPN stopped when the log file could not grow. akon now
+  drops log lines until the disk has space.
+- **Split routes.** The kernel refused a route such as `10.1.2.3/16`. A route
+  that held the server's own address sent the tunnel into itself. Both now work.
+- **Server answers.** akon now reads chunked HTTP bodies, quotes and entities in
+  login forms, and names that are not ASCII in the VPN profile. An answer that
+  is cut off is an error. An answer without an end no longer fills the memory.
+- **TOTP secrets.** akon refused a valid secret whose last character had unused
+  bits set.
 - **Keepalive replies.** Each Echo-Reply to the server carried a wrong magic
   number and one byte too many.
 - **Logout.** akon sent the logout inside the tunnel, where the server ignores
@@ -123,6 +141,9 @@ wording and exit codes in the breaking changes below.
 
 ### Development
 
+- TLA+ models check the order of the steps in recovery and in the `akon vpn`
+  commands. A Lean proof checks the retry rules. Property tests check the
+  protocol code with generated inputs. See `verification/` and ADR 0005.
 - The default test run no longer uses the session keyring. The tests that use
   it run only with `AKON_RUN_KEYRING_TESTS=1`.
 - Namespace tests run `akon vpn on` against a test server and break the path.
