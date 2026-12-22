@@ -396,35 +396,52 @@ fn tag_attr(attrs: &str, name: &str) -> Option<String> {
     None
 }
 
-/// Decode the five predefined XML entities and trim no whitespace (callers trim
-/// as needed). Unknown entities are left verbatim.
-fn decode_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
+/// Decode the five predefined XML entities and numeric character references.
+/// Trims no whitespace (callers trim as needed). Anything else after a `&` is
+/// left verbatim.
+pub(crate) fn decode_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
-        let tail = &rest[amp..];
-        if let Some(semi) = tail.find(';') {
-            let entity = &tail[..=semi];
-            match entity {
-                "&amp;" => out.push('&'),
-                "&lt;" => out.push('<'),
-                "&gt;" => out.push('>'),
-                "&quot;" => out.push('"'),
-                "&apos;" => out.push('\''),
-                other => out.push_str(other),
+        let tail = &rest[amp + 1..];
+        let end = tail.bytes().take(LONGEST_ENTITY).position(|b| b == b';');
+        match end.and_then(|end| Some((entity(&tail[..end])?, end))) {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &tail[end + 1..];
             }
-            rest = &tail[semi + 1..];
-        } else {
-            out.push('&');
-            rest = &tail[1..];
+            None => {
+                out.push('&');
+                rest = tail;
+            }
         }
     }
     out.push_str(rest);
     out
+}
+
+/// How far after a `&` to look for the `;`. The longest reference is
+/// `#x10FFFF;`, with room for some leading zeros.
+const LONGEST_ENTITY: usize = 16;
+
+/// The character that the entity `&name;` stands for.
+fn entity(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let digits = name.strip_prefix('#')?;
+            let code = match digits.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => digits.parse(),
+            };
+            char::from_u32(code.ok()?)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -476,6 +493,16 @@ mod tests {
     fn parse_profile_decodes_entities() {
         let xml = r#"<favorites type="VPN"><favorite><params>a=1&amp;b=2</params></favorite></favorites>"#;
         assert_eq!(parse_profile(xml).unwrap(), "a=1&b=2");
+    }
+
+    #[test]
+    fn decode_entities_reads_numeric_references_and_keeps_a_bare_ampersand() {
+        assert_eq!(decode_entities("&#34;&#x22;&#39;"), "\"\"'");
+        assert_eq!(decode_entities("a&b&amp;c"), "a&b&c");
+        assert_eq!(
+            decode_entities("&nbsp; &#x110000; &"),
+            "&nbsp; &#x110000; &"
+        );
     }
 
     #[test]
