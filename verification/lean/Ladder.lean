@@ -30,6 +30,7 @@ inductive Step where
 def quietReset : Nat := 300000
 def loginGapMin : Nat := 35000
 def loginGapMax : Nat := 300000
+def loginQuiet : Nat := 900000
 def maxFailures : Nat := 15
 
 /-- The gap after `n` resumes, before jitter. -/
@@ -50,6 +51,7 @@ structure Ladder where
   rung : Rung
   resumes : Nat
   lastResume : Option Nat
+  resumeNow : Bool
   loginGap : Nat
   lastLogin : Nat
   failures : Nat
@@ -58,7 +60,7 @@ structure Ladder where
 namespace Ladder
 
 def new (loginAt : Nat) : Ladder :=
-  { rung := .resume, resumes := 0, lastResume := none,
+  { rung := .resume, resumes := 0, lastResume := none, resumeNow := false,
     loginGap := loginGapMin, lastLogin := loginAt, failures := 0 }
 
 /-- `Attempt` when `readyAt` has come, and otherwise the wait until then. -/
@@ -75,30 +77,30 @@ def next (l : Ladder) (now : Nat) (jitter : Int) : Ladder × Step :=
       | none => (l, .attempt .resume)
       | some last =>
         if now - last ≥ quietReset then ({ l with resumes := 0 }, .attempt .resume)
+        else if l.resumeNow then (l, .attempt .resume)
         else (l, stepAt .resume (last + jittered (resumeGap l.resumes) jitter) now)
 
 def started (l : Ladder) (rung : Rung) (now : Nat) : Ladder :=
   match rung with
-  | .resume => { l with resumes := l.resumes + 1, lastResume := some now }
-  | .login => { l with lastLogin := now }
+  | .resume => { l with resumes := l.resumes + 1, lastResume := some now, resumeNow := false }
+  | .login =>
+    let gap := if now - l.lastLogin ≥ loginQuiet then loginGapMin else l.loginGap
+    { l with loginGap := min (gap * 2) loginGapMax, lastLogin := now }
 
 def succeeded (l : Ladder) : Ladder :=
-  { l with failures := 0, rung := .resume, loginGap := loginGapMin }
+  { l with failures := 0, rung := .resume }
 
-def failed (l : Ladder) : Ladder :=
-  { l with
-    failures := l.failures + 1
-    loginGap := if l.rung = .login then min (l.loginGap * 2) loginGapMax else l.loginGap }
+def failed (l : Ladder) : Ladder := { l with failures := l.failures + 1 }
 
 def refused (l : Ladder) : Ladder :=
   { l with failures := l.failures + 1, rung := .login }
 
 def needsLogin (l : Ladder) : Ladder := { l with rung := .login }
 
-def networkBack (l : Ladder) : Ladder := { l with lastResume := none }
+def networkBack (l : Ladder) : Ladder := { l with resumeNow := true }
 
 def hurry (l : Ladder) : Ladder :=
-  { l with lastResume := none, loginGap := loginGapMin }
+  { l with resumeNow := true, loginGap := loginGapMin }
 
 end Ladder
 
@@ -276,7 +278,9 @@ theorem resumeGap_bounds (n : Nat) : 1000 ≤ resumeGap n ∧ resumeGap n ≤ 30
 def Ready (l : Ladder) (now : Nat) : Rung → Prop
   | .login => l.lastLogin + l.loginGap ≤ now
   | .resume => ∀ last, l.lastResume = some last →
-      (last + quietReset ≤ now ∧ l.resumes = 0) ∨ 5 * last + 4 * resumeGap l.resumes ≤ 5 * now
+      (last + quietReset ≤ now → l.resumes = 0) ∧
+      (last + quietReset ≤ now ∨ l.resumeNow = true ∨
+        5 * last + 4 * resumeGap l.resumes ≤ 5 * now)
 
 /-- What `next` can do: it changes at most `resumes`, and it asks only for an
 attempt that is ready. -/
@@ -312,22 +316,28 @@ theorem next_spec (l : Ladder) (now : Nat) (j : Int) :
           refine ⟨.inr ⟨last, hl, hq, rfl⟩, fun r h => ?_⟩
           cases h
           exact ⟨hr.symm, hf, by simp [Ready, hl, hq]⟩
-        · refine ⟨.inl rfl, fun r h => ?_⟩
-          simp only [Ladder.stepAt] at h
-          split at h
-          · cases h
-          · cases h
-            refine ⟨hr.symm, hf, ?_⟩
-            have := jittered_bounds (resumeGap l.resumes) j
-            simp only [Ready, hl, Option.some.injEq]
-            rintro _ rfl
-            right
-            omega
+        · rename_i hq
+          have hq : ¬ last + quietReset ≤ now := by simp only [quietReset] at *; omega
+          split
+          · rename_i hnow
+            refine ⟨.inl rfl, fun r h => ?_⟩
+            cases h
+            exact ⟨hr.symm, hf, by simp [Ready, hl, hq, hnow]⟩
+          · refine ⟨.inl rfl, fun r h => ?_⟩
+            simp only [Ladder.stepAt] at h
+            split at h
+            · cases h
+            · cases h
+              refine ⟨hr.symm, hf, ?_⟩
+              have := jittered_bounds (resumeGap l.resumes) j
+              simp only [Ready, hl, Option.some.injEq]
+              rintro _ rfl
+              exact ⟨fun h => absurd h hq, .inr (.inr (by omega))⟩
 
 /-- True in every state that the supervisor can reach. -/
 structure Good (s : Sys) : Prop where
-  gapLow : loginGapMin ≤ s.ladder.loginGap
-  gapHigh : s.ladder.loginGap ≤ loginGapMax
+  gap : s.ladder.loginGap = 35000 ∨ s.ladder.loginGap = 70000 ∨ s.ladder.loginGap = 140000 ∨
+    s.ladder.loginGap = 280000 ∨ s.ladder.loginGap = 300000
   limit : s.ladder.failures ≤ maxFailures
   loginPast : s.ladder.lastLogin ≤ s.clock
   resumePast : ∀ last, s.ladder.lastResume = some last → last ≤ s.clock
@@ -335,8 +345,18 @@ structure Good (s : Sys) : Prop where
     r = s.ladder.rung ∧ s.ladder.failures < maxFailures ∧ Ready s.ladder s.clock r
   busy : ∀ r, s.phase = .busy r → r = s.ladder.rung ∧ s.ladder.failures < maxFailures
 
+theorem Good.gapLow {s : Sys} (g : Good s) : loginGapMin ≤ s.ladder.loginGap := by
+  have := g.gap
+  simp only [loginGapMin]
+  omega
+
+theorem Good.gapHigh {s : Sys} (g : Good s) : s.ladder.loginGap ≤ loginGapMax := by
+  have := g.gap
+  simp only [loginGapMax]
+  omega
+
 theorem good_init (t : Nat) : Good (init t) := by
-  constructor <;> simp [init, Ladder.new, loginGapMin, loginGapMax]
+  constructor <;> simp [init, Ladder.new, loginGapMin]
 
 /-- What a legal `next` does to the system. -/
 theorem step_next {s s' : Sys} {now : Nat} {j : Int} (h : s.step (.next now j) = some s') :
@@ -410,14 +430,13 @@ theorem afterNudge_busy {p : Phase} {r : Rung} : afterNudge p = .busy r ↔ p = 
   cases p <;> simp [afterNudge]
 
 theorem good_step {s s' : Sys} {c : Call} (g : Good s) (h : s.step c = some s') : Good s' := by
-  obtain ⟨gl, gh, lim, lp, rp, gt, gb⟩ := g
+  obtain ⟨gl, lim, lp, rp, gt, gb⟩ := g
   cases c with
   | next now j =>
     obtain ⟨hc, hc', -, hb, hl, ht⟩ := step_next h
     rcases hl with hl | ⟨last, hlast, hq, hl⟩
     · constructor <;> simp only [hl, hc'] at *
       · exact gl
-      · exact gh
       · exact lim
       · omega
       · intro last h; have := rp last h; omega
@@ -425,7 +444,6 @@ theorem good_step {s s' : Sys} {c : Call} (g : Good s) (h : s.step c = some s') 
       · intro r h; exact absurd h (hb r)
     · constructor <;> simp only [hl, hc'] at *
       · exact gl
-      · exact gh
       · exact lim
       · omega
       · intro last h; have := rp last h; omega
@@ -434,21 +452,20 @@ theorem good_step {s s' : Sys} {c : Call} (g : Good s) (h : s.step c = some s') 
   | started r now =>
     obtain ⟨hp, rfl, rfl⟩ := step_started h
     have := gt r hp
-    cases r <;> constructor <;> simp_all [Ladder.started]
+    cases r with
+    | resume => constructor <;> simp_all [Ladder.started]
+    | login =>
+      constructor <;> simp_all [Ladder.started]
+      simp only [loginGapMin, loginGapMax]
+      split <;> omega
   | failed =>
     obtain ⟨⟨r, hr⟩, rfl⟩ := step_failed h
     have := (gb r hr).2
-    constructor <;> simp only [Ladder.failed, loginGapMin, loginGapMax] at *
-    · split <;> omega
-    · split <;> omega
-    · omega
-    · exact lp
-    · exact rp
-    · simp
-    · simp
+    constructor <;> simp_all [Ladder.failed]
+    omega
   | succeeded =>
     obtain ⟨-, rfl⟩ := step_succeeded h
-    constructor <;> simp_all [Ladder.succeeded, loginGapMin, loginGapMax]
+    constructor <;> simp_all [Ladder.succeeded]
   | refused =>
     obtain ⟨hr, rfl⟩ := step_refused h
     have := (gb _ hr).2
@@ -463,7 +480,7 @@ theorem good_step {s s' : Sys} {c : Call} (g : Good s) (h : s.step c = some s') 
   | hurry =>
     cases h
     constructor <;>
-      simp_all [Ladder.hurry, loginGapMin, loginGapMax, afterNudge_told, afterNudge_busy]
+      simp_all [Ladder.hurry, loginGapMin, afterNudge_told, afterNudge_busy]
 
 theorem good_run {s s' : Sys} {cs : List Call} (g : Good s) (h : s.run cs = some s') : Good s' :=
   run_induct (P := fun _ s => Good s) (Q := fun _ => True)
@@ -667,63 +684,55 @@ theorem first_login_waits_35_s {t t₁ : Nat} {s : Sys} {pre : List Call}
   simp only [init, Ladder.new, Ready, loginGapMin] at *
   omega
 
-/-- After a failed login the next login waits at least 70 s, unless the user
-asks for an attempt. -/
-theorem a_failed_login_doubles_the_gap {t t₁ t₂ : Nat} {s : Sys} {pre mid : List Call}
-    (h : (init t).run
-      (pre ++ .started .login t₁ :: .failed :: (mid ++ [.started .login t₂])) = some s)
+/-- After a login of recovery the next login waits at least 70 s, whether the
+first one worked or not, unless the user asks for an attempt. -/
+theorem a_login_doubles_the_gap {t t₁ t₂ : Nat} {s : Sys} {pre mid : List Call}
+    (h : (init t).run (pre ++ .started .login t₁ :: (mid ++ [.started .login t₂])) = some s)
     (noHurry : ∀ c ∈ mid, c ≠ .hurry) : t₁ + 70000 ≤ t₂ := by
   obtain ⟨m, -, g, h⟩ := split_run h
   obtain ⟨m₁, h₁, h⟩ := run_cons h
-  obtain ⟨m₂, h₂, h⟩ := run_cons h
-  obtain ⟨m₃, h₃, h⟩ := run_append h
-  obtain ⟨m₄, h₄, -⟩ := run_cons h
+  obtain ⟨m₂, h₂, h⟩ := run_append h
+  obtain ⟨m₃, h₃, -⟩ := run_cons h
   have g₁ := good_step g h₁
-  have g₂ := good_step g₁ h₂
   have key := run_induct
     (P := fun _ s => Good s ∧ (t₁ + 70000 ≤ s.ladder.lastLogin ∨
-      s.ladder.lastLogin = t₁ ∧ s.ladder.rung = .login ∧ 70000 ≤ s.ladder.loginGap ∧
-        ∀ r, s.phase ≠ .busy r))
-    (Q := fun c => c ≠ .hurry) ?_ mid [] m₂ m₃ noHurry ?_ h₃
-  · obtain ⟨g₃, key⟩ := key
-    obtain ⟨hp, rfl, -⟩ := step_started h₄
-    have ready := (g₃.told _ hp).2.2
+      s.ladder.lastLogin = t₁ ∧ 70000 ≤ s.ladder.loginGap))
+    (Q := fun c => c ≠ .hurry) ?_ mid [] m₁ m₂ noHurry ?_ h₂
+  · obtain ⟨g₂, key⟩ := key
+    obtain ⟨hp, rfl, -⟩ := step_started h₃
+    have ready := (g₂.told _ hp).2.2
     simp only [Ready] at ready
     omega
   · intro pre c s s' hc ⟨g, p⟩ h
     refine ⟨good_step g h, ?_⟩
-    rcases p with p | ⟨pl, pr, pg, pb⟩
+    rcases p with p | ⟨pl, pg⟩
     · exact .inl (Nat.le_trans p (lastLogin_grows g h))
     · cases c with
       | next now j =>
-        obtain ⟨-, -, -, hb, hl, -⟩ := step_next h
+        obtain ⟨-, -, -, -, hl, -⟩ := step_next h
         right
-        rcases hl with hl | ⟨_, _, _, hl⟩ <;> simp only [hl] <;> exact ⟨pl, pr, pg, hb⟩
+        rcases hl with hl | ⟨_, _, _, hl⟩ <;> simp only [hl] <;> exact ⟨pl, pg⟩
       | started r now =>
         obtain ⟨hp, rfl, rfl⟩ := step_started h
-        obtain ⟨hr, -, ready⟩ := g.told _ hp
-        rw [pr] at hr
-        subst hr
-        left
-        simp only [Ladder.started, Ready] at *
-        omega
-      | failed => obtain ⟨⟨r, hr⟩, -⟩ := step_failed h; exact absurd hr (pb r)
-      | succeeded => obtain ⟨⟨r, hr⟩, -⟩ := step_succeeded h; exact absurd hr (pb r)
-      | refused => exact absurd (step_refused h).1 (pb _)
-      | needsLogin => exact absurd (step_needsLogin h).1 (pb _)
-      | networkBack =>
-        cases h
-        exact .inr ⟨pl, pr, pg, fun r hr => pb r (afterNudge_busy.1 hr)⟩
+        cases r with
+        | resume => exact .inr ⟨pl, pg⟩
+        | login =>
+          have ready := (g.told _ hp).2.2
+          left
+          simp only [Ladder.started, Ready] at *
+          omega
+      | failed => obtain ⟨-, rfl⟩ := step_failed h; exact .inr ⟨pl, pg⟩
+      | succeeded => obtain ⟨-, rfl⟩ := step_succeeded h; exact .inr ⟨pl, pg⟩
+      | refused => obtain ⟨-, rfl⟩ := step_refused h; exact .inr ⟨pl, pg⟩
+      | needsLogin => obtain ⟨-, rfl⟩ := step_needsLogin h; exact .inr ⟨pl, pg⟩
+      | networkBack => cases h; exact .inr ⟨pl, pg⟩
       | hurry => exact absurd rfl hc
-  · refine ⟨g₂, .inr ?_⟩
-    obtain ⟨hp, -, rfl⟩ := step_started h₁
-    obtain ⟨-, rfl⟩ := step_failed h₂
-    have hr := (g.told _ hp).1
+  · refine ⟨g₁, .inr ?_⟩
+    obtain ⟨-, rfl, rfl⟩ := step_started h₁
     have low := g.gapLow
-    simp only [Ladder.started, Ladder.failed, ← hr, loginGapMin, loginGapMax] at *
-    refine ⟨trivial, trivial, ?_, by simp⟩
-    simp only [ite_true]
-    omega
+    simp only [Ladder.started, loginGapMin, loginGapMax] at *
+    refine ⟨trivial, ?_⟩
+    split <;> omega
 
 /-! ## Rule c: resumes keep their gap -/
 
@@ -738,34 +747,109 @@ theorem resumes_are_800_ms_apart {t t₁ t₂ : Nat} {s : Sys} {pre mid : List C
   obtain ⟨m₃, h₃, -⟩ := run_cons h
   have g₁ := good_step g h₁
   have key := run_induct
-    (P := fun _ s => Good s ∧ ∃ last, s.ladder.lastResume = some last ∧ t₁ ≤ last)
+    (P := fun _ s => Good s ∧ s.ladder.resumeNow = false ∧
+      ∃ last, s.ladder.lastResume = some last ∧ t₁ ≤ last)
     (Q := fun c => isNudge c = false) ?_ mid [] m₁ m₂ noNudge ?_ h₂
-  · obtain ⟨g₂, last, hl, hge⟩ := key
+  · obtain ⟨g₂, hn, last, hl, hge⟩ := key
     obtain ⟨hp, rfl, -⟩ := step_started h₃
-    have ready := (g₂.told _ hp).2.2 last hl
+    have ready := ((g₂.told _ hp).2.2 last hl).2
     have := resumeGap_bounds m₂.ladder.resumes
-    simp only [quietReset] at ready
+    simp only [hn, quietReset, Bool.false_eq_true, false_or] at ready
     omega
-  · intro pre c s s' hc ⟨g, last, hl, hge⟩ h
+  · intro pre c s s' hc ⟨g, hn, last, hl, hge⟩ h
     refine ⟨good_step g h, ?_⟩
     cases c with
     | next now j =>
       obtain ⟨-, -, -, -, he, -⟩ := step_next h
-      rcases he with he | ⟨_, _, _, he⟩ <;> exact ⟨last, by simp [he, hl], hge⟩
+      rcases he with he | ⟨_, _, _, he⟩ <;>
+        exact ⟨by simp [he, hn], last, by simp [he, hl], hge⟩
     | started r now =>
       obtain ⟨-, rfl, rfl⟩ := step_started h
       have := g.resumePast last hl
       cases r
-      · exact ⟨_, rfl, by omega⟩
-      · exact ⟨last, hl, hge⟩
-    | failed => obtain ⟨-, rfl⟩ := step_failed h; exact ⟨last, hl, hge⟩
-    | succeeded => obtain ⟨-, rfl⟩ := step_succeeded h; exact ⟨last, hl, hge⟩
-    | refused => obtain ⟨-, rfl⟩ := step_refused h; exact ⟨last, hl, hge⟩
-    | needsLogin => obtain ⟨-, rfl⟩ := step_needsLogin h; exact ⟨last, hl, hge⟩
+      · exact ⟨rfl, _, rfl, by omega⟩
+      · exact ⟨hn, last, hl, hge⟩
+    | failed => obtain ⟨-, rfl⟩ := step_failed h; exact ⟨hn, last, hl, hge⟩
+    | succeeded => obtain ⟨-, rfl⟩ := step_succeeded h; exact ⟨hn, last, hl, hge⟩
+    | refused => obtain ⟨-, rfl⟩ := step_refused h; exact ⟨hn, last, hl, hge⟩
+    | needsLogin => obtain ⟨-, rfl⟩ := step_needsLogin h; exact ⟨hn, last, hl, hge⟩
     | networkBack => cases hc
     | hurry => cases hc
   · obtain ⟨-, rfl, rfl⟩ := step_started h₁
-    exact ⟨g₁, _, rfl, Nat.le_refl _⟩
+    exact ⟨g₁, rfl, _, rfl, Nat.le_refl _⟩
+
+/-- A call that starts no resume keeps the time of the last one, and counts no
+new resume. -/
+theorem no_resume_step {s s' : Sys} {c : Call} (hc : isResume c = false)
+    (h : s.step c = some s') :
+    s'.ladder.lastResume = s.ladder.lastResume ∧ s'.ladder.resumes ≤ s.ladder.resumes := by
+  cases c with
+  | next now j =>
+    obtain ⟨-, -, -, -, hl, -⟩ := step_next h
+    rcases hl with hl | ⟨_, _, _, hl⟩ <;> simp [hl]
+  | started r now =>
+    obtain ⟨-, -, rfl⟩ := step_started h
+    cases r
+    · cases hc
+    · exact ⟨rfl, Nat.le_refl _⟩
+  | failed => obtain ⟨-, rfl⟩ := step_failed h; exact ⟨rfl, Nat.le_refl _⟩
+  | succeeded => obtain ⟨-, rfl⟩ := step_succeeded h; exact ⟨rfl, Nat.le_refl _⟩
+  | refused => obtain ⟨-, rfl⟩ := step_refused h; exact ⟨rfl, Nat.le_refl _⟩
+  | needsLogin => obtain ⟨-, rfl⟩ := step_needsLogin h; exact ⟨rfl, Nat.le_refl _⟩
+  | networkBack => cases h; exact ⟨rfl, Nat.le_refl _⟩
+  | hurry => cases h; exact ⟨rfl, Nat.le_refl _⟩
+
+theorem no_resume_run {s s' : Sys} {cs : List Call} (hc : ∀ c ∈ cs, isResume c = false)
+    (h : s.run cs = some s') :
+    s'.ladder.lastResume = s.ladder.lastResume ∧ s'.ladder.resumes ≤ s.ladder.resumes :=
+  run_induct
+    (P := fun _ m => m.ladder.lastResume = s.ladder.lastResume ∧
+      m.ladder.resumes ≤ s.ladder.resumes)
+    (Q := fun c => isResume c = false)
+    (fun _ _ _ _ q p h =>
+      have n := no_resume_step q h
+      ⟨n.1.trans p.1, Nat.le_trans n.2 p.2⟩)
+    cs [] s s' hc ⟨rfl, Nat.le_refl _⟩ h
+
+/-- After 5 minutes with no resume the gaps start again from 1 s, with or
+without a nudge: when a resume starts that long after the one before it, the
+wait for the next resume is at most 1.2 s. -/
+theorem quiet_restarts_the_gaps {t t₁ t₂ : Nat} {s : Sys} {pre mid post : List Call}
+    (h : (init t).run (pre ++ .started .resume t₁ ::
+      (mid ++ .started .resume t₂ :: post)) = some s)
+    (quiet : t₁ + 300000 ≤ t₂)
+    (noneBetween : ∀ c ∈ mid, isResume c = false) (noneAfter : ∀ c ∈ post, isResume c = false)
+    (now : Nat) (j : Int) (later : s.clock ≤ now) (ms : Nat)
+    (onResumes : s.ladder.rung = .resume)
+    (hw : (s.ladder.next now j).2 = .wait ms) : ms ≤ 1200 := by
+  have g := good_run (good_init t) h
+  obtain ⟨m, -, g₀, h⟩ := split_run h
+  obtain ⟨m₁, h₁, h⟩ := run_cons h
+  obtain ⟨m₂, h₂, h⟩ := run_append h
+  obtain ⟨m₃, h₃, h₄⟩ := run_cons h
+  have g₂ := good_run (good_step g₀ h₁) h₂
+  have last₂ := (no_resume_run noneBetween h₂).1
+  have few := (no_resume_run noneAfter h₄).2
+  obtain ⟨-, -, rfl⟩ := step_started h₁
+  obtain ⟨hp, rfl, rfl⟩ := step_started h₃
+  have reset := ((g₂.told _ hp).2.2 t₁ last₂).1 quiet
+  have few : s.ladder.resumes ≤ 1 := by simpa [Ladder.started, reset] using few
+  have gap : resumeGap s.ladder.resumes = 1000 := by
+    match hr : s.ladder.resumes with
+    | 0 | 1 => rfl
+    | n + 2 => omega
+  unfold Ladder.next Ladder.stepAt at hw
+  simp only [onResumes, gap] at hw
+  have := (jittered_bounds 1000 j).2
+  split at hw
+  · cases hw
+  · split at hw
+    · cases hw
+    · rename_i last hr
+      have := g.resumePast last hr
+      repeat' split at hw
+      all_goals cases hw
+      omega
 
 /-! ## Rule d: limits on the number of attempts in any time window
 
@@ -815,6 +899,92 @@ theorem login_rate {t : Nat} {m s : Sys} {pre mid : List Call}
     · simp only [hl, Bool.false_eq_true, ite_false, Nat.add_zero] at *
       omega
 
+def isHurry : Call → Bool
+  | .hurry => true
+  | _ => false
+
+/-- How far a series of logins may run ahead of one login per 300 s, for the
+gap that comes next: the first gaps are shorter than the last one. -/
+def loginHeadStart (gap : Nat) : Nat :=
+  if gap ≤ 35000 then 35000
+  else if gap ≤ 70000 then 300000
+  else if gap ≤ 140000 then 530000
+  else if gap ≤ 280000 then 690000
+  else 710000
+
+theorem loginHeadStart_bound (gap : Nat) : loginHeadStart gap ≤ 710000 := by
+  unfold loginHeadStart
+  repeat' split
+  all_goals omega
+
+/-- Each login pays 300 s with its gap and with the longer gap that follows. -/
+theorem loginHeadStart_step {gap : Nat}
+    (h : gap = 35000 ∨ gap = 70000 ∨ gap = 140000 ∨ gap = 280000 ∨ gap = 300000) :
+    loginHeadStart gap + 300000 ≤ loginHeadStart (min (gap * 2) 300000) + gap ∧
+      300000 ≤ loginHeadStart (min (gap * 2) 300000) := by
+  rcases h with rfl | rfl | rfl | rfl | rfl <;> decide
+
+/-- **The long-term login limit.** In any window, the logins stay under one for
+each 300 s of the window, plus a head start of 710 s, whether they work or not.
+So a session that logs in and dies again and again soon gets one login per
+5 minutes. Each `hurry` adds at most 675 s, which is fewer than 3 logins. -/
+theorem login_rate_long_term {t : Nat} {m s : Sys} {pre mid : List Call}
+    (h₁ : (init t).run pre = some m) (h₂ : m.run mid = some s) :
+    300000 * mid.countP isLogin ≤
+      (s.clock - m.clock) + 675000 * mid.countP isHurry + 710000 := by
+  have g := good_run (good_init t) h₁
+  have key := run_induct
+    (P := fun pre s => Good s ∧ m.clock ≤ s.clock ∧
+      (pre.countP isLogin = 0 ∨
+        300000 * pre.countP isLogin + m.clock ≤
+          s.ladder.lastLogin + 675000 * pre.countP isHurry + loginHeadStart s.ladder.loginGap))
+    (Q := fun _ => True) ?_ mid [] m s (by simp) ⟨g, Nat.le_refl _, .inl (by simp)⟩ h₂
+  · obtain ⟨g, hc, hn⟩ := key
+    have := g.loginPast
+    have := loginHeadStart_bound s.ladder.loginGap
+    simp only [List.nil_append] at hn
+    omega
+  · intro pre c s s' _ ⟨g, hc, hn⟩ h
+    refine ⟨good_step g h, Nat.le_trans hc (clock_grows h), ?_⟩
+    simp only [List.countP_append, List.countP_singleton]
+    cases c with
+    | next now j =>
+      obtain ⟨-, -, -, -, hl, -⟩ := step_next h
+      rcases hl with hl | ⟨_, _, _, hl⟩ <;> simpa [hl, isLogin, isHurry] using hn
+    | started r now =>
+      obtain ⟨hp, rfl, rfl⟩ := step_started h
+      cases r with
+      | resume => simpa [Ladder.started, isLogin, isHurry] using hn
+      | login =>
+        have ready := (g.told _ hp).2.2
+        have step := loginHeadStart_step g.gap
+        have first := loginHeadStart_step (gap := 35000) (.inl rfl)
+        have := loginHeadStart_bound s.ladder.loginGap
+        simp only [Ladder.started, Ready, isLogin, isHurry, Bool.false_eq_true, ite_true,
+          ite_false, Nat.add_zero] at *
+        right
+        split
+        · rename_i quiet
+          simp only [loginQuiet, loginGapMin, loginGapMax] at *
+          omega
+        · simp only [loginGapMax] at *
+          omega
+    | failed => obtain ⟨-, rfl⟩ := step_failed h; simpa [Ladder.failed, isLogin, isHurry] using hn
+    | succeeded =>
+      obtain ⟨-, rfl⟩ := step_succeeded h; simpa [Ladder.succeeded, isLogin, isHurry] using hn
+    | refused =>
+      obtain ⟨-, rfl⟩ := step_refused h; simpa [Ladder.refused, isLogin, isHurry] using hn
+    | needsLogin =>
+      obtain ⟨-, rfl⟩ := step_needsLogin h; simpa [Ladder.needsLogin, isLogin, isHurry] using hn
+    | networkBack => cases h; simpa [Ladder.networkBack, isLogin, isHurry] using hn
+    | hurry =>
+      cases h
+      have := loginHeadStart_bound s.ladder.loginGap
+      have first : loginHeadStart 35000 = 35000 := by decide
+      simp only [Ladder.hurry, isLogin, isHurry, loginGapMin, Bool.false_eq_true, ite_true,
+        ite_false, Nat.add_zero, first]
+      omega
+
 /-- How far a series of resumes may run ahead of one resume per 24 s: the
 first gaps are shorter than the last one of 30 s less 20 %. -/
 def headStart : Nat → Nat
@@ -839,6 +1009,13 @@ theorem headStart_bounds (n : Nat) :
   | 0 | 1 | 2 | 3 | 4 | 5 => decide
   | n + 6 => simp [headStart]
 
+/-- A nudge that no resume used yet has paid for one resume. -/
+def paid : Bool → Nat
+  | true => 24000
+  | false => 0
+
+theorem paid_bound (b : Bool) : paid b ≤ 24000 := by cases b <;> decide
+
 /-- In any window, the resumes stay under one for each 24 s of the window, plus
 one for each nudge, plus a head start of 119.2 s (fewer than 5 resumes). -/
 theorem resume_rate {t : Nat} {m s : Sys} {pre mid : List Call}
@@ -848,72 +1025,62 @@ theorem resume_rate {t : Nat} {m s : Sys} {pre mid : List Call}
   have g := good_run (good_init t) h₁
   have key := run_induct
     (P := fun pre s => Good s ∧ m.clock ≤ s.clock ∧
-      (pre.countP isResume = 0 ∨
-        match s.ladder.lastResume with
-        | none => 24000 * pre.countP isResume + 24000 + m.clock ≤
-            s.clock + 24000 * pre.countP isNudge + headStart s.ladder.resumes
-        | some last =>
-          (s.ladder.resumes ≠ 0 ∧ 24000 * pre.countP isResume + m.clock ≤
-            last + 24000 * pre.countP isNudge + headStart s.ladder.resumes) ∨
+      (pre.countP isResume = 0 ∨ ∃ last, s.ladder.lastResume = some last ∧
+        ((s.ladder.resumes ≠ 0 ∧
+            24000 * pre.countP isResume + paid s.ladder.resumeNow + m.clock ≤
+              last + 24000 * pre.countP isNudge + headStart s.ladder.resumes) ∨
           (last + 300000 ≤ s.clock ∧ s.ladder.resumes = 0 ∧
             24000 * pre.countP isResume + m.clock ≤
-              last + 24000 * pre.countP isNudge + 119200)))
+              last + 24000 * pre.countP isNudge + 119200))))
     (Q := fun _ => True) ?_ mid [] m s (by simp) ⟨g, Nat.le_refl _, .inl (by simp)⟩ h₂
   · obtain ⟨g, hc, hn⟩ := key
     have hb := (headStart_bounds s.ladder.resumes).2.2
-    have hp := g.resumePast
     simp only [List.nil_append] at hn
-    cases hl : s.ladder.lastResume with
-    | none => simp only [hl] at hn; omega
-    | some last => have := hp last hl; simp only [hl] at hn; omega
+    rcases hn with hn | ⟨last, hl, hn⟩
+    · omega
+    · have := g.resumePast last hl
+      omega
   · intro pre c s s' _ ⟨g, hc, hn⟩ h
     refine ⟨good_step g h, Nat.le_trans hc (clock_grows h), ?_⟩
     have hb := headStart_bounds s.ladder.resumes
-    have nudge : ∀ l : Ladder, l.lastResume = none → l.resumes = s.ladder.resumes →
-        (pre.countP isResume = 0 ∨
-          24000 * pre.countP isResume + 24000 + m.clock ≤
-            s.clock + 24000 * (pre.countP isNudge + 1) + headStart l.resumes) := by
-      intro l _ hr
-      rw [hr]
-      cases hl : s.ladder.lastResume with
-      | none => simp only [hl] at hn; omega
-      | some last => have := g.resumePast last hl; simp only [hl] at hn; omega
     simp only [List.countP_append, List.countP_singleton]
     cases c with
     | next now j =>
       obtain ⟨hc₁, hc₂, -, -, hl, -⟩ := step_next h
       simp only [isResume, isNudge, Bool.false_eq_true, ite_false, Nat.add_zero]
-      rcases hl with hl | ⟨last, hlast, hq, hl⟩
-      · rw [hl, hc₂]
-        cases hr : s.ladder.lastResume with
-        | none => simp only [hr] at hn ⊢; omega
-        | some last => simp only [hr] at hn ⊢; omega
-      · simp only [quietReset] at hq
-        simp only [hl, hc₂, hlast] at hn ⊢
-        rcases hn with hn | hn
-        · exact .inl hn
-        · exact .inr (.inr ⟨hq, trivial, by omega⟩)
+      rcases hn with hn | ⟨last, hr, hn⟩
+      · exact .inl hn
+      · right
+        rcases hl with hl | ⟨last', hr', hq, hl⟩
+        · rw [hl, hc₂]
+          exact ⟨last, hr, by omega⟩
+        · rw [hr] at hr'
+          cases hr'
+          rw [hl, hc₂]
+          exact ⟨last, hr, .inr ⟨hq, rfl, by omega⟩⟩
     | started r now =>
       obtain ⟨hp, rfl, rfl⟩ := step_started h
       cases r with
       | login => simpa [Ladder.started, isResume, isNudge] using hn
       | resume =>
-        have ready := (g.told _ hp).2.2
         have hs := headStart_step s.ladder.resumes
-        have past := g.resumePast
-        simp only [Ladder.started, isResume, isNudge, Ready, quietReset] at *
-        right
-        simp
-        cases hl : s.ladder.lastResume with
-        | none => simp only [hl] at hn; omega
-        | some last =>
-          have := ready last hl
-          have := past last hl
-          simp only [hl] at hn
-          by_cases h0 : s.ladder.resumes = 0
-          · omega
+        simp only [Ladder.started, isResume, isNudge, Bool.false_eq_true, ite_true, ite_false,
+          Nat.add_zero]
+        refine .inr ⟨_, rfl, .inl ⟨Nat.succ_ne_zero _, ?_⟩⟩
+        simp only [paid]
+        rcases hn with hn | ⟨last, hl, hn⟩
+        · omega
+        · have past := g.resumePast last hl
+          have ready := (g.told _ hp).2.2 last hl
+          simp only [quietReset] at ready
+          rcases hn with ⟨h0, hn⟩ | hn
           · have := hs h0
-            omega
+            rcases ready.2 with hq | hnow | hgap
+            · exact absurd (ready.1 hq) h0
+            · simp only [hnow, paid] at hn
+              omega
+            · omega
+          · omega
     | failed => obtain ⟨-, rfl⟩ := step_failed h; simpa [Ladder.failed, isResume, isNudge] using hn
     | succeeded =>
       obtain ⟨-, rfl⟩ := step_succeeded h; simpa [Ladder.succeeded, isResume, isNudge] using hn
@@ -921,12 +1088,14 @@ theorem resume_rate {t : Nat} {m s : Sys} {pre mid : List Call}
       obtain ⟨-, rfl⟩ := step_refused h; simpa [Ladder.refused, isResume, isNudge] using hn
     | needsLogin =>
       obtain ⟨-, rfl⟩ := step_needsLogin h; simpa [Ladder.needsLogin, isResume, isNudge] using hn
-    | networkBack =>
+    | networkBack | hurry =>
       cases h
-      simpa [Ladder.networkBack, isResume, isNudge] using nudge s.ladder.networkBack rfl rfl
-    | hurry =>
-      cases h
-      simpa [Ladder.hurry, isResume, isNudge] using nudge s.ladder.hurry rfl rfl
+      have := paid_bound s.ladder.resumeNow
+      simp only [Ladder.networkBack, Ladder.hurry, isResume, isNudge, Bool.false_eq_true, ite_true,
+        ite_false, Nat.add_zero, paid]
+      rcases hn with hn | ⟨last, hl, hn⟩
+      · exact .inl hn
+      · exact .inr ⟨last, hl, by omega⟩
 
 /-! ## Recovery never gets stuck -/
 
@@ -952,12 +1121,9 @@ theorem waits_are_bounded {t : Nat} {s : Sys} {cs : List Call}
         have := g.resumePast last hr
         have := (jittered_bounds (resumeGap s.ladder.resumes) j).2
         have := (resumeGap_bounds s.ladder.resumes).2
-        split at hw
-        · cases hw
-        · simp only at hw
-          split at hw
-          · cases hw; omega
-          · cases hw
+        repeat' split at hw
+        all_goals cases hw
+        omega
 
 /-- With fewer than 15 failures in a row, an attempt is always due within
 5 minutes of the last call. -/
@@ -998,12 +1164,25 @@ example :
       ((List.range 15).map (fun i => login (i + 1))).flatten
     ((init 0).run calls).isSome ∧ calls.countP isAttempt = 16 := by decide
 
-/-- Two logins exactly 35 s apart. -/
+/-- Two logins exactly 35 s apart, after a `hurry`. -/
 example : ((init 0).run
     [.next 0 0, .started .resume 0, .refused,
-      .next 35000 0, .started .login 35000, .succeeded,
+      .next 35000 0, .started .login 35000, .succeeded, .hurry,
       .next 36000 0, .started .resume 36000, .refused,
       .next 70000 0, .started .login 70000]).isSome := by decide
+
+/-- 4 logins that all work in a window of 490 s, with no `hurry`: exactly the
+long-term limit. -/
+example :
+    let login (start : Nat) : List Call :=
+      [.next (start - 1000) 0, .started .resume (start - 1000), .refused,
+        .next start 0, .started .login start, .succeeded]
+    let calls := (login 1000000).tail.tail.tail.tail ++ login 1070000 ++ login 1210000 ++
+      login 1490000
+    let opened := (init 0).run
+      [.next 999000 0, .started .resume 999000, .refused, .next 1000000 0]
+    (opened.bind (·.run calls)).isSome ∧
+      300000 * calls.countP isLogin = (1490000 - 1000000) + 710000 := by decide
 
 /-- Two resumes exactly 800 ms apart. -/
 example : ((init 0).run
@@ -1029,14 +1208,20 @@ A proof with a hole would list `sorryAx` here. -/
 /-- info: 'Recovery.first_login_waits_35_s' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms first_login_waits_35_s
 
-/-- info: 'Recovery.a_failed_login_doubles_the_gap' depends on axioms: [propext, Classical.choice, Quot.sound] -/
-#guard_msgs in #print axioms a_failed_login_doubles_the_gap
+/-- info: 'Recovery.a_login_doubles_the_gap' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms a_login_doubles_the_gap
 
 /-- info: 'Recovery.resumes_are_800_ms_apart' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms resumes_are_800_ms_apart
 
+/-- info: 'Recovery.quiet_restarts_the_gaps' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms quiet_restarts_the_gaps
+
 /-- info: 'Recovery.login_rate' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms login_rate
+
+/-- info: 'Recovery.login_rate_long_term' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms login_rate_long_term
 
 /-- info: 'Recovery.resume_rate' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms resume_rate
@@ -1099,6 +1284,7 @@ def question (s : Sys) (last : Option (Nat × Int)) : Roll Call := do
   let quiet := match s.ladder.lastResume with
     | some at' => at' + quietReset - s.clock
     | none => 0
+  let loginQuiet' := s.ladder.lastLogin + loginQuiet - s.clock
   match last with
   | some (ms, same) =>
     pick (.next (s.clock + ms) same) [
@@ -1112,7 +1298,9 @@ def question (s : Sys) (last : Option (Nat × Int)) : Roll Call := do
       (8, .next (s.clock + small) jitter),
       (1, .next (s.clock + large) jitter),
       (1, .next (s.clock + quiet) jitter),
-      (1, .next (s.clock + (quiet - 1)) jitter)]
+      (1, .next (s.clock + (quiet - 1)) jitter),
+      (1, .next (s.clock + loginQuiet') jitter),
+      (1, .next (s.clock + (loginQuiet' - 1)) jitter)]
 
 /-- The next call of a trace. -/
 def choose (mood : Mood) (s : Sys) (last : Option (Nat × Int)) : Roll Call := do

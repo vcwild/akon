@@ -30,11 +30,18 @@ const QUIET_RESET: Duration = Duration::from_secs(300);
 
 /// The minimum gap between the starts of two logins. A TOTP code lasts 30 s,
 /// so a login never reuses one, and the server's 15 to 30 s "no favorites"
-/// window after a login has passed. The gap doubles after each failed login.
+/// window after a login has passed. The gap doubles after each login, also one
+/// that worked, so a session that keeps dying does not log in every 35 s.
 const LOGIN_GAP: Duration = Duration::from_secs(35);
 
 /// The largest gap between logins.
 const LOGIN_GAP_MAX: Duration = Duration::from_secs(300);
+
+/// The login gaps start again from the first after this long with no login.
+/// It must be at least 710 s. Then the quiet time pays for the short first
+/// gaps, and the long-term limit stays at one login per [`LOGIN_GAP_MAX`]. See
+/// `login_rate_long_term` in `verification/lean/Ladder.lean`.
+const LOGIN_QUIET: Duration = Duration::from_secs(900);
 
 /// akon stops after this many failed attempts in a row.
 pub const MAX_FAILURES: u32 = 15;
@@ -66,7 +73,9 @@ pub struct Ladder {
     /// Resume attempts since the gaps last started again.
     resumes: usize,
     last_resume: Option<Instant>,
-    /// The current gap between logins.
+    /// The next resume skips its gap.
+    resume_now: bool,
+    /// The gap between the last login and the next one.
     login_gap: Duration,
     last_login: Instant,
     failures: u32,
@@ -79,6 +88,7 @@ impl Ladder {
             rung: Rung::Resume,
             resumes: 0,
             last_resume: None,
+            resume_now: false,
             login_gap: LOGIN_GAP,
             last_login: login_at,
             failures: 0,
@@ -108,6 +118,9 @@ impl Ladder {
             self.resumes = 0;
             return None;
         }
+        if self.resume_now {
+            return None;
+        }
         let gap = RESUME_GAPS[(self.resumes.max(1) - 1).min(RESUME_GAPS.len() - 1)];
         Some(last + gap.mul_f64(1.0 + JITTER * jitter.clamp(-1.0, 1.0)))
     }
@@ -119,25 +132,31 @@ impl Ladder {
             Rung::Resume => {
                 self.resumes += 1;
                 self.last_resume = Some(now);
+                self.resume_now = false;
             }
-            Rung::Login => self.last_login = now,
+            Rung::Login => {
+                let gap = if now.saturating_duration_since(self.last_login) >= LOGIN_QUIET {
+                    LOGIN_GAP
+                } else {
+                    self.login_gap
+                };
+                self.login_gap = (gap * 2).min(LOGIN_GAP_MAX);
+                self.last_login = now;
+            }
         }
     }
 
     /// The tunnel carries traffic again: the failure count resets, and the next
-    /// recovery starts with a resume.
+    /// recovery starts with a resume. The gaps stay, since the tunnel may die
+    /// again at once.
     pub fn succeeded(&mut self) {
         self.failures = 0;
         self.rung = Rung::Resume;
-        self.login_gap = LOGIN_GAP;
     }
 
-    /// An attempt failed. After a failed login the login gap doubles.
+    /// An attempt failed.
     pub fn failed(&mut self) {
         self.failures += 1;
-        if self.rung == Rung::Login {
-            self.login_gap = (self.login_gap * 2).min(LOGIN_GAP_MAX);
-        }
     }
 
     /// The server refused a resume, so the session is gone: the attempt
@@ -156,13 +175,13 @@ impl Ladder {
     /// The physical network came back: the next resume may go at once. The
     /// gaps between logins stay, since they spare the login server.
     pub fn network_back(&mut self) {
-        self.last_resume = None;
+        self.resume_now = true;
     }
 
     /// The user asked for an attempt now: the next resume skips its gap, and
     /// the gap before a login drops back to its minimum.
     pub fn hurry(&mut self) {
-        self.last_resume = None;
+        self.resume_now = true;
         self.login_gap = LOGIN_GAP;
     }
 
@@ -252,6 +271,41 @@ mod tests {
     }
 
     #[test]
+    fn the_gaps_start_again_after_5_quiet_minutes_with_a_nudge() {
+        let nudges: [fn(&mut Ladder); 2] = [Ladder::network_back, Ladder::hurry];
+        for nudge in nudges {
+            let t0 = Instant::now();
+            let mut ladder = Ladder::new(t0);
+            for _ in 0..6 {
+                ladder.started(Rung::Resume, t0);
+                ladder.failed();
+            }
+
+            nudge(&mut ladder);
+
+            assert_eq!(ladder.next(t0 + S(300), 0.0), Step::Attempt(Rung::Resume));
+            ladder.started(Rung::Resume, t0 + S(300));
+            ladder.failed();
+            assert_eq!(ladder.next(t0 + S(300), 0.0), Step::Wait(S(1)));
+        }
+    }
+
+    #[test]
+    fn a_nudge_skips_one_gap_only() {
+        let t0 = Instant::now();
+        let mut ladder = Ladder::new(t0);
+        ladder.started(Rung::Resume, t0);
+        ladder.failed();
+        ladder.network_back();
+        assert_eq!(ladder.next(t0, 0.0), Step::Attempt(Rung::Resume));
+
+        ladder.started(Rung::Resume, t0);
+        ladder.failed();
+
+        assert_eq!(ladder.next(t0, 0.0), Step::Wait(S(2)));
+    }
+
+    #[test]
     fn a_refused_resume_moves_to_a_login_35_s_after_the_last_one() {
         let t0 = Instant::now();
         let mut ladder = Ladder::new(t0);
@@ -281,6 +335,47 @@ mod tests {
         }
 
         assert_eq!(gaps, [70, 140, 280, 300, 300]);
+    }
+
+    #[test]
+    fn a_session_that_keeps_dying_logs_in_every_5_minutes() {
+        let t0 = Instant::now();
+        let mut ladder = Ladder::new(t0);
+        let mut now = t0;
+        let mut logins = Vec::new();
+        while logins.len() < 7 {
+            match ladder.next(now, 0.0) {
+                Step::Wait(gap) => now += gap,
+                Step::Attempt(Rung::Resume) => {
+                    ladder.started(Rung::Resume, now);
+                    ladder.refused();
+                }
+                Step::Attempt(Rung::Login) => {
+                    ladder.started(Rung::Login, now);
+                    ladder.succeeded();
+                    logins.push(now);
+                }
+                Step::Stop => panic!("each login worked"),
+            }
+        }
+
+        let gaps: Vec<u64> = logins.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(gaps, [70, 140, 280, 300, 300, 300]);
+    }
+
+    #[test]
+    fn the_login_gaps_start_again_after_15_minutes_with_no_login() {
+        let t0 = Instant::now();
+        let after_a_login_at = |second: Duration| {
+            let mut ladder = Ladder::new(t0);
+            ladder.needs_login();
+            ladder.started(Rung::Login, t0 + S(35));
+            ladder.started(Rung::Login, t0 + S(35) + second);
+            ladder.next(t0 + S(35) + second, 0.0)
+        };
+
+        assert_eq!(after_a_login_at(S(899)), Step::Wait(S(140)));
+        assert_eq!(after_a_login_at(S(900)), Step::Wait(S(70)));
     }
 
     #[test]
