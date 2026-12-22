@@ -147,6 +147,21 @@ def tun_state():
     return None
 
 
+def tun_ipv6_off():
+    """Whether akon turned IPv6 off on its tun, so it holds no IPv6 address.
+    With IPv6 on, the kernel's router solicitations go into the tunnel and
+    wake the acknowledgement watch, and the silent scenario never reaches the
+    silence watch."""
+    names = [link["ifname"] for link in json.loads(run("ip", "-j", "link", "show"))
+             if link["ifname"].startswith("tun")]
+    if not names:
+        return False
+    with open(f"/proc/sys/net/ipv6/conf/{names[0]}/disable_ipv6") as f:
+        disabled = f.read().strip() == "1"
+    links = json.loads(run("ip", "-j", "-6", "addr", "show", "dev", names[0]) or "[]")
+    return disabled and not any(link.get("addr_info") for link in links)
+
+
 def tunnel_port():
     """The local port of akon's established connection to the server."""
     out = run("ss", "-Htn", "state", "established", f"( dport = :{PORT} )")
@@ -181,11 +196,6 @@ def start_server(server_bin, work):
         f"/proc/{server.pid}/ns/net") != os.readlink("/proc/self/ns/net"), 5)
 
     run("ip", "link", "set", "lo", "up")
-    # akon is IPv4 only. Without this the kernel's IPv6 router solicitations on
-    # the tun go into the tunnel and wake the acknowledgement watch, so the
-    # silent scenario would never reach the silence watch.
-    for knob in ("all", "default"):
-        run("sysctl", "-qw", f"net.ipv6.conf.{knob}.disable_ipv6=1")
     run("ip", "link", "add", "phy0", "type", "veth", "peer", "name", "srv0",
         "netns", str(server.pid))
     run("ip", "addr", "add", f"{HOST_IP}/24", "dev", "phy0")
@@ -286,6 +296,7 @@ def main():
         result["connect_ms"] = round((pinger.replies_after(started)[0] - started) * 1000)
 
         before = tun_state()
+        result["tun_ipv6_off"] = tun_ipv6_off()
         port = wait_for("one tunnel connection", tunnel_port, 5)
         ctx = {"server_ns": server.pid, "port": port}
         result["pin_before"] = pin_route()

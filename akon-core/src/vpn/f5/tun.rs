@@ -153,6 +153,17 @@ fn write_sysctl(key: &str, value: &str) -> io::Result<()> {
     std::fs::write(sysctl_proc_path(key), value)
 }
 
+/// Turn IPv6 off on the tun. akon rejects IP6CP, so the tunnel carries IPv4
+/// only. With IPv6 on, the kernel gives the tun a link-local address and sends
+/// router solicitations and MLD reports into a tunnel that cannot carry them.
+/// A kernel booted with `ipv6.disable=1` has no such setting, which is fine.
+fn disable_ipv6(dev: &str) -> io::Result<()> {
+    match std::fs::write(format!("/proc/sys/net/ipv6/conf/{dev}/disable_ipv6"), "1") {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 /// Parse a `dest/prefix` CIDR (or a bare IP, treated as /32) into
 /// `(Ipv4Addr, prefix)`. Returns `None` if unparseable.
 fn parse_cidr(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
@@ -272,6 +283,11 @@ impl TunDevice for LinuxTun {
             } else {
                 eprintln!("[tun-cfg] WARN: assigned IP {addr} is not valid IPv4");
             }
+        }
+
+        // Before the link comes up, so the kernel never adds the address.
+        if let Err(e) = disable_ipv6(&dev) {
+            tracing::warn!("could not turn IPv6 off on {dev}: {e}");
         }
 
         // Bring the link up.

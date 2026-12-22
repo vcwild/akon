@@ -75,6 +75,10 @@ fn run(scenario: &str) -> Option<Value> {
         report["pin_after"], report["pin_before"],
         "{scenario} lost the pin route"
     );
+    assert_eq!(
+        report["tun_ipv6_off"], true,
+        "{scenario} left IPv6 on the tun"
+    );
     Some(report)
 }
 
