@@ -71,6 +71,11 @@ pub enum F5Error {
     #[error("authentication failed: {0}")]
     AuthFailed(String),
 
+    /// The server answered the login with something other than a verdict on the
+    /// credentials, as it does while it starts.
+    #[error("the login is not available: {0}")]
+    LoginUnavailable(String),
+
     /// The F5 options/profile XML was missing required fields.
     #[error("invalid F5 config: {0}")]
     InvalidConfig(String),

@@ -49,6 +49,8 @@ pub struct F5ServerScript {
     /// How often the server sends an LCP Echo-Request on an open tunnel, as
     /// a real F5 server polls every 30 s. `None` sends none.
     pub poll_every: Option<std::time::Duration>,
+    /// Answer every login page with HTTP 503, as a server that still starts.
+    pub starting: bool,
 }
 
 impl Default for F5ServerScript {
@@ -62,6 +64,7 @@ impl Default for F5ServerScript {
             hdlc: false,
             realistic: false,
             poll_every: None,
+            starting: false,
         }
     }
 }
@@ -121,6 +124,8 @@ pub struct F5ServerActor {
     script: F5ServerScript,
     /// How many `/myvpn` upgrades this session has answered.
     upgrades: std::sync::atomic::AtomicU32,
+    /// How many times a client submitted credentials.
+    submissions: std::sync::atomic::AtomicU32,
     /// How many logout requests carried the session cookie.
     logouts: std::sync::atomic::AtomicU32,
     /// How many tunnels are open.
@@ -135,6 +140,7 @@ impl F5ServerActor {
         Self {
             script,
             upgrades: std::sync::atomic::AtomicU32::new(0),
+            submissions: std::sync::atomic::AtomicU32::new(0),
             logouts: std::sync::atomic::AtomicU32::new(0),
             open: std::sync::atomic::AtomicU32::new(0),
             takeover: tokio::sync::Notify::new(),
@@ -144,6 +150,11 @@ impl F5ServerActor {
     /// How many `/myvpn` upgrades this session has answered.
     pub fn upgrades(&self) -> u32 {
         self.upgrades.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many times a client submitted credentials.
+    pub fn submissions(&self) -> u32 {
+        self.submissions.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How many logout requests carried the session cookie.
@@ -218,6 +229,8 @@ impl F5ServerActor {
 
         if method == "POST" {
             // Credential POST: succeed (set both session cookies) or re-serve form.
+            self.submissions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.handle_auth_post_close(transport).await;
         } else if path.contains("index.php3") {
             self.respond_close(transport, 200, &[], profile_xml().as_bytes())
@@ -229,6 +242,9 @@ impl F5ServerActor {
             self.logouts
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.respond_close(transport, 200, &[], b"").await;
+        } else if self.script.starting {
+            self.respond_close(transport, 503, &[], b"<html>starting</html>")
+                .await;
         } else if !has_cookie {
             // Initial GET with no session cookie: redirect to the logon page and
             // set an intermediate (insufficient) MRHSession cookie — exactly the

@@ -514,6 +514,7 @@ fn failure_event(e: &F5Error) -> LifecycleEvent {
     let kind = match e {
         F5Error::AuthFailed(_) => FailureKind::Authentication,
         F5Error::TunnelUpgradeRejected(_)
+        | F5Error::LoginUnavailable(_)
         | F5Error::MalformedHttp(_)
         | F5Error::BadEncapMagic(_)
         | F5Error::TruncatedFrame { .. }
@@ -625,6 +626,9 @@ async fn authenticate(
     let mut pending_post: Option<String> = None;
     // Number of HTML forms we have actually parsed (openconnect's form_order).
     let mut form_order = 0u32;
+    // The form that was filled in last: where it went, and its field names.
+    let mut submitted: Option<(String, Vec<String>)> = None;
+    let mut sent_password = false;
 
     // Generous bound: redirect chains + multi-step auth still terminate.
     for _step in 0..16 {
@@ -671,6 +675,14 @@ async fn authenticate(
         let html = String::from_utf8_lossy(&resp.body);
         let form = match F5AuthForm::parse(&html) {
             Some(f) => f,
+            // Only an answer to the password says something about it.
+            None if !sent_password || resp.status >= 500 => {
+                return Err(F5Error::LoginUnavailable(format!(
+                    "no login form found (HTTP {}); the server may be starting, or present a \
+                     SAML/JS login not yet supported",
+                    resp.status
+                )));
+            }
             None => {
                 return Err(F5Error::AuthFailed(format!(
                     "no login form found (HTTP {}); the server may present a SAML/JS login \
@@ -700,6 +712,17 @@ async fn authenticate(
         } else {
             resolve_target(&next_path, &form.action)
         };
+        // The server asks for the same again when it rejects the credentials. A
+        // second try with them can only lock the account.
+        let names = form.fields.iter().map(|field| field.name.clone()).collect();
+        let this = Some((next_path.clone(), names));
+        if submitted == this {
+            return Err(F5Error::AuthFailed(
+                "the server asked for the same credentials again".into(),
+            ));
+        }
+        submitted = this;
+        sent_password |= form.fields.iter().any(|field| field.is_password());
         pending_post = Some(body);
     }
 
@@ -1810,6 +1833,62 @@ mod tests {
             .await
             .expect("the echo arrives through the tunnel");
         }
+    }
+
+    /// Log in to a server that follows `script`, and return how it ends.
+    #[cfg(feature = "test-actors")]
+    async fn failed_login(
+        script: crate::vpn::testkit::f5_server_actor::F5ServerScript,
+    ) -> (
+        FailureKind,
+        Arc<crate::vpn::testkit::f5_server_actor::F5ServerActor>,
+    ) {
+        use crate::vpn::backend::Credentials;
+        use crate::vpn::testkit::f5_server_actor::{ActorFactory, F5ServerActor};
+        use crate::vpn::testkit::fake_tun::FakeTun;
+
+        let actor = Arc::new(F5ServerActor::new(script));
+        let mut backend = NativeF5Backend::with_factory_and_parts(
+            Box::new(ActorFactory::new(Arc::clone(&actor))),
+            Box::new(FakeTun::new().0),
+            Box::new(NoopDns),
+            "vpn.example.com",
+        );
+        let mut events = backend
+            .connect(Credentials::new("tester", "1234567890"))
+            .unwrap();
+        loop {
+            match events.recv().await.expect("the login ends") {
+                LifecycleEvent::Failed { kind, .. } => return (kind, actor),
+                other => assert!(!matches!(other, LifecycleEvent::Connected { .. })),
+            }
+        }
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn rejected_credentials_are_sent_once() {
+        use crate::vpn::testkit::f5_server_actor::F5ServerScript;
+
+        let (kind, actor) = failed_login(F5ServerScript::auth_failure()).await;
+
+        assert_eq!(kind, FailureKind::Authentication);
+        assert_eq!(actor.submissions(), 1, "a repeat can lock the account");
+    }
+
+    #[cfg(feature = "test-actors")]
+    #[tokio::test]
+    async fn a_server_that_still_starts_does_not_reject_the_credentials() {
+        use crate::vpn::testkit::f5_server_actor::F5ServerScript;
+
+        let (kind, actor) = failed_login(F5ServerScript {
+            starting: true,
+            ..F5ServerScript::default()
+        })
+        .await;
+
+        assert_eq!(kind, FailureKind::Network, "akon tries again later");
+        assert_eq!(actor.submissions(), 0);
     }
 
     /// Serves the login, never answers the first request after it, and serves
