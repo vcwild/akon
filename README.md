@@ -553,6 +553,13 @@ Run tests that require the mock keyring with
 cargo test -p akon-core --test integration_keyring_tests --features mock-keyring -- --nocapture
 ```
 
+The tests that use the real session keyring run only on request, because they
+write to it and a locked keyring asks for your password:
+
+```bash
+AKON_RUN_KEYRING_TESTS=1 cargo test --test keyring_tests --test get_password_tests
+```
+
 Notes:
 
 - `lazy_static` is declared as an optional dependency enabled by `mock-keyring` and also present

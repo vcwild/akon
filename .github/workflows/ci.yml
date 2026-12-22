@@ -9,9 +9,9 @@
 #  - The privileged/online suites SELF-SKIP here: the real-TUN, netns, podman,
 #    and production sign-off tests gate on env flags / capabilities / podman and
 #    return early when those are absent.
-#  - The real GNOME-Keyring tests self-skip when no secret-service daemon is
-#    present (the case on CI); keyring logic is covered deterministically by the
-#    dedicated `mock-keyring` job below.
+#  - The real GNOME-Keyring tests run only with AKON_RUN_KEYRING_TESTS=1, so no
+#    test run touches a session keyring; keyring logic is covered
+#    deterministically by the dedicated `mock-keyring` job below.
 name: CI
 
 on:

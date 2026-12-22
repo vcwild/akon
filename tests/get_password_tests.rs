@@ -11,6 +11,15 @@ use std::process::Command;
 
 const AKON_BINARY: &str = "target/debug/akon";
 
+/// These tests write to the session keyring, so they run only on request.
+fn keyring_tests_enabled() -> bool {
+    let enabled = std::env::var("AKON_RUN_KEYRING_TESTS").as_deref() == Ok("1");
+    if !enabled {
+        eprintln!("skipping: set AKON_RUN_KEYRING_TESTS=1 to use the session keyring");
+    }
+    enabled
+}
+
 #[test]
 fn test_get_password_command_exists() {
     let output = Command::new(AKON_BINARY)
@@ -25,11 +34,7 @@ fn test_get_password_command_exists() {
 
 #[test]
 fn test_get_password_with_temp_config() {
-    // Skip this test in CI environments as it requires system keyring access
-    // The mock keyring is used for unit tests, but integration tests with
-    // the binary still need the real keyring
-    if std::env::var("CI").is_ok() {
-        eprintln!("Skipping test_get_password_with_temp_config in CI environment");
+    if !keyring_tests_enabled() {
         return;
     }
 

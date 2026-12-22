@@ -7,6 +7,8 @@ use std::{fs, process::Command};
 use tempfile::TempDir;
 
 const AKON_BINARY: &str = "target/debug/akon";
+/// A session bus that does not exist, so `akon` never reaches the keyring.
+const NO_SESSION_BUS: &str = "unix:path=/nonexistent/akon-test-bus";
 
 fn write_config(temp_dir: &TempDir, lazy_mode: bool) {
     let config_path = temp_dir.path().join("config.toml");
@@ -28,6 +30,7 @@ fn test_lazy_mode_disabled_shows_help() {
         .env("AKON_CONFIG_DIR", temp_dir.path())
         .env("AKON_STATE_FILE", &state_path)
         .env("NO_COLOR", "1")
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_SESSION_BUS)
         .output()
         .expect("failed to run akon binary");
 
@@ -58,6 +61,7 @@ fn test_lazy_mode_enabled_invokes_vpn_on() {
         .env("AKON_CONFIG_DIR", temp_dir.path())
         .env("AKON_STATE_FILE", &state_path)
         .env("NO_COLOR", "1")
+        .env("DBUS_SESSION_BUS_ADDRESS", NO_SESSION_BUS)
         .output()
         .expect("failed to run akon binary");
 
