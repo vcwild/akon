@@ -105,9 +105,11 @@ serde_json = "1.0"
 libc = "0.2"
 
 [dev-dependencies]
+async-trait = "0.1"
 cargo-tarpaulin = "0.27"
 tempfile = "3.0"
 lazy_static = "1.5"
+tokio = { version = "1.35", features = ["test-util"] }
 
 # Profile optimizations for faster builds and better caching
 [profile.dev]

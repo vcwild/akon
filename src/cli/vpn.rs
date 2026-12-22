@@ -500,10 +500,8 @@ async fn native_supervise(
         beat,
         clock: akon_core::vpn::f5::netwatch::SleepClock::new(),
     };
-    sup.run(&mut akon_core::vpn::recovery::Ladder::new(
-        std::time::Instant::now(),
-    ))
-    .await
+    sup.run(&mut akon_core::vpn::recovery::Ladder::new(now()))
+        .await
 }
 
 #[cfg(target_os = "linux")]
@@ -649,7 +647,10 @@ impl Supervisor<'_> {
                 continue;
             }
             let cause = match self.clock.slept() {
-                Some(slept) => format!("{cause}, after the host slept {} s", slept.as_secs()),
+                Some(slept) => {
+                    ladder.slept(slept);
+                    format!("{cause}, after the host slept {} s", slept.as_secs())
+                }
                 None => cause,
             };
             warn!("{cause}; recovering");
@@ -677,7 +678,7 @@ impl Supervisor<'_> {
     ) -> Result<bool, AkonError> {
         use akon_core::vpn::recovery::{Rung, Step, MAX_FAILURES};
 
-        let started = std::time::Instant::now();
+        let started = now();
         let mut steps: Vec<String> = Vec::new();
         loop {
             if !self.net.is_up() {
@@ -693,8 +694,11 @@ impl Supervisor<'_> {
                 info!("the physical network is back");
                 ladder.network_back();
             }
-            let now = std::time::Instant::now();
-            match ladder.next(now, jitter()) {
+            if let Some(slept) = self.clock.slept() {
+                ladder.slept(slept);
+            }
+            let asked_at = now();
+            match ladder.next(asked_at, jitter()) {
                 Step::Stop => {
                     return Err(
                         self.give_up(&format!("{MAX_FAILURES} recovery attempts failed in a row"))
@@ -729,16 +733,16 @@ impl Supervisor<'_> {
                         reason: cause.to_string(),
                         attempt: ladder.failures() + 1,
                     });
-                    ladder.started(rung, now);
+                    ladder.started(rung, asked_at);
                     let (name, outcome) = match rung {
                         Rung::Resume => ("resume", self.try_resume(ladder).await),
                         Rung::Login => ("login", self.try_login(ladder).await?),
                     };
-                    let took = now.elapsed().as_secs_f64();
+                    let took = (now() - asked_at).as_secs_f64();
                     match outcome {
                         Attempt::Recovered => {
                             steps.push(format!("{name} {took:.1}s ok"));
-                            let total = started.elapsed();
+                            let total = now() - started;
                             info!(
                                 signal = %cause,
                                 rung = name,
@@ -893,6 +897,12 @@ impl Network {
         self.up = matches!(change, NetChange::Up { .. });
         change
     }
+}
+
+/// The time that the ladder counts in: tokio's clock, which a test can pause.
+#[cfg(target_os = "linux")]
+fn now() -> std::time::Instant {
+    tokio::time::Instant::now().into_std()
 }
 
 /// A random value from -1 to 1 for the ladder's jitter, taken from the clock.
@@ -1878,13 +1888,34 @@ mod supervisor_tests {
     use akon_core::vpn::f5::NativeF5Backend;
     use akon_core::vpn::recovery::{Ladder, Rung};
     use akon_core::vpn::testkit::f5_server_actor::{ActorFactory, F5ServerActor, F5ServerScript};
-    use akon_core::vpn::testkit::fake_tun::FakeTun;
+    use akon_core::vpn::testkit::fake_tun::{FakeTun, FakeTunHandle};
     use akon_core::vpn::transport::{Transport, TransportFactory};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
     const SOON: Duration = Duration::from_secs(5);
+
+    /// The way to the server: connections fail while the network is down.
+    #[derive(Clone)]
+    struct Path {
+        actor: Arc<F5ServerActor>,
+        up: Arc<AtomicBool>,
+        /// Connections that akon tried to open.
+        tries: Arc<AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl TransportFactory for Path {
+        async fn connect(&self) -> std::io::Result<Box<dyn Transport>> {
+            self.tries.fetch_add(1, Ordering::SeqCst);
+            if !self.up.load(Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::NetworkUnreachable.into());
+            }
+            ActorFactory::new(Arc::clone(&self.actor)).connect().await
+        }
+    }
 
     struct Fixture {
         dir: tempfile::TempDir,
@@ -1894,6 +1925,8 @@ mod supervisor_tests {
         backend: NativeF5Backend,
         events: UnboundedReceiver<LifecycleEvent>,
         actor: Arc<F5ServerActor>,
+        path: Path,
+        tun: FakeTunHandle,
         network: UnboundedSender<NetChange>,
         script: Option<UnboundedReceiver<NetChange>>,
     }
@@ -1901,9 +1934,14 @@ mod supervisor_tests {
     impl Fixture {
         async fn connected() -> Self {
             let actor = Arc::new(F5ServerActor::new(F5ServerScript::default()));
-            let (tun, _) = FakeTun::new();
+            let path = Path {
+                actor: Arc::clone(&actor),
+                up: Arc::new(AtomicBool::new(true)),
+                tries: Arc::default(),
+            };
+            let (tun, tun_handle) = FakeTun::new();
             let mut backend = NativeF5Backend::with_factory_and_parts(
-                Box::new(ActorFactory::new(Arc::clone(&actor))),
+                Box::new(path.clone()),
                 Box::new(tun),
                 Box::new(NoopDns),
                 "vpn.example.com",
@@ -1930,6 +1968,8 @@ mod supervisor_tests {
                 backend,
                 events,
                 actor,
+                path,
+                tun: tun_handle,
                 network,
                 script: Some(script),
             }
@@ -2044,5 +2084,106 @@ mod supervisor_tests {
             matches!(event, Some(LifecycleEvent::HealthDegraded { .. })),
             "{event:?}"
         );
+    }
+
+    /// Numbers that look random and are the same for the same seed.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, limit: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % limit
+        }
+    }
+
+    /// Wait until a packet from the OS comes back through the tunnel.
+    async fn echo(tun: &FakeTunHandle) {
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        packet[3] = 20;
+        let before = tun.packets_to_os().len();
+        while tun.packets_to_os().len() == before {
+            tun.inject_from_os(packet.clone());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Break the path in a random order, then check the promise: traffic flows
+    /// within 10 s after the network is back, and akon then leaves the server
+    /// alone.
+    async fn survive(seed: u64) {
+        let mut dice = Dice(seed);
+        let mut fixture = Fixture::connected().await;
+        let state_path = fixture.dir.path().join("state.json");
+        let (actor, path) = (Arc::clone(&fixture.actor), fixture.path.clone());
+        let (tun, network) = (fixture.tun.clone(), fixture.network.clone());
+        let mut ladder = Ladder::new(now());
+        let mut supervisor = fixture.supervisor(&state_path);
+
+        let story = async {
+            let up = |slept| NetChange::Up {
+                slept,
+                addresses: Default::default(),
+            };
+            for _ in 0..12 {
+                match dice.below(4) {
+                    0 => drop(rival(&actor).await),
+                    1 => {
+                        path.up.store(false, Ordering::SeqCst);
+                        network.send(NetChange::Down).unwrap();
+                    }
+                    2 => {
+                        path.up.store(true, Ordering::SeqCst);
+                        network.send(up(None)).unwrap();
+                    }
+                    _ => {
+                        path.up.store(true, Ordering::SeqCst);
+                        network.send(up(Some(Duration::from_secs(60)))).unwrap();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(dice.below(20_000))).await;
+            }
+            if dice.below(2) == 0 {
+                // A roam: the network goes, takes the connection along and is
+                // back a moment later.
+                path.up.store(false, Ordering::SeqCst);
+                network.send(NetChange::Down).unwrap();
+                drop(rival(&actor).await);
+                tokio::time::sleep(Duration::from_millis(dice.below(3_000))).await;
+            }
+            path.up.store(true, Ordering::SeqCst);
+            network.send(up(None)).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), echo(&tun))
+                .await
+                .unwrap_or_else(|_| panic!("seed {seed}: no traffic 10 s after the network"));
+
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let tries = path.tries.load(Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            assert_eq!(
+                path.tries.load(Ordering::SeqCst),
+                tries,
+                "seed {seed}: akon opens connections on a working tunnel"
+            );
+            echo(&tun).await;
+        };
+
+        tokio::select! {
+            end = supervisor.run(&mut ladder) => panic!("seed {seed}: the supervisor ended: {end:?}"),
+            () = story => {}
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_order_of_faults_roams_and_sleeps_ends_with_a_working_tunnel() {
+        // AKON_TEST_SEEDS=1000..2000 runs others.
+        let seeds = std::env::var("AKON_TEST_SEEDS").unwrap_or_else(|_| "0..40".into());
+        let (first, end) = seeds.split_once("..").expect("a range like 0..40");
+        for seed in first.parse().unwrap()..end.parse().unwrap() {
+            survive(seed).await;
+        }
     }
 }

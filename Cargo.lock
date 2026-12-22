@@ -28,6 +28,7 @@ name = "akon"
 version = "3.0.0"
 dependencies = [
  "akon-core",
+ "async-trait",
  "cargo-tarpaulin",
  "chrono",
  "clap",
