@@ -41,6 +41,10 @@ pub fn timestamp() -> String {
 
 /// Copy `reader` to `out` one line at a time, with `now()` and a space in front of
 /// each line. A last line without a newline gets one.
+///
+/// A line that `out` does not take, as on a full disk, is dropped. The copy must
+/// go on: without a reader on the pipe the next `println!` would panic and end
+/// the VPN.
 pub fn copy_stamped<R: BufRead, W: Write>(
     reader: R,
     out: &mut W,
@@ -54,9 +58,10 @@ pub fn copy_stamped<R: BufRead, W: Write>(
         stamped.push(b' ');
         stamped.extend_from_slice(&line);
         stamped.push(b'\n');
-        out.write_all(&stamped)?;
+        let _ = out.write_all(&stamped);
     }
-    out.flush()
+    let _ = out.flush();
+    Ok(())
 }
 
 /// Send stdout and stderr through a thread that puts [`timestamp`] in front of every
@@ -163,6 +168,36 @@ mod tests {
     #[test]
     fn empty_lines_keep_their_place() {
         assert_eq!(stamped("one\n\ntwo\n"), "T one\nT \nT two\n");
+    }
+
+    /// Takes nothing while the disk is full.
+    struct Disk {
+        full: bool,
+        lines: Vec<u8>,
+    }
+
+    impl Write for Disk {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.full) {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            self.lines.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_full_disk_drops_lines_and_keeps_reading() {
+        let mut disk = Disk {
+            full: true,
+            lines: Vec::new(),
+        };
+
+        copy_stamped(Cursor::new("lost\nkept\n"), &mut disk, || "T".to_string()).unwrap();
+
+        assert_eq!(disk.lines, b"T kept\n");
     }
 
     #[test]
