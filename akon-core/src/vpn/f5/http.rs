@@ -301,7 +301,10 @@ pub async fn read_response<T: Transport + ?Sized>(
                 .await
                 .map_err(|e| F5Error::MalformedHttp(format!("recv body failed: {}", e)))?;
             if n == 0 {
-                break;
+                return Err(F5Error::MalformedHttp(format!(
+                    "connection closed after {} of {len} body bytes",
+                    body.len()
+                )));
             }
             body.extend_from_slice(&chunk[..n]);
         }
@@ -449,6 +452,17 @@ mod tests {
         assert_eq!(cookies.len(), 2);
         assert!(cookies[0].contains("MRHSession=abc"));
         assert!(cookies[1].contains("F5_ST="));
+    }
+
+    #[tokio::test]
+    async fn a_body_shorter_than_its_content_length_is_an_error() {
+        let (mut client, mut server) = MemoryTransport::pair();
+        server
+            .send(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n<LAN0>")
+            .await
+            .unwrap();
+        server.close().await.unwrap();
+        assert!(read_response(&mut client).await.is_err());
     }
 
     #[tokio::test]
