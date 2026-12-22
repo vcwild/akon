@@ -243,28 +243,56 @@ macro_rules! debug_log {
 }
 pub(crate) use debug_log;
 
+/// The largest response head to accept.
+const MAX_HEAD: usize = 64 * 1024;
+
+/// The largest response body to accept. Login pages and tunnel options are far
+/// smaller.
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// Read once from `transport` onto the end of `buf`. A closed connection is an
+/// error, and so is a `buf` that already holds more than `limit` bytes.
+async fn read_more<T: Transport + ?Sized>(
+    transport: &mut T,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), F5Error> {
+    if buf.len() > limit {
+        return Err(too_large(limit));
+    }
+    let mut chunk = [0u8; 4096];
+    let n = transport
+        .recv(&mut chunk)
+        .await
+        .map_err(|e| F5Error::MalformedHttp(format!("recv failed: {e}")))?;
+    if n == 0 {
+        return Err(F5Error::MalformedHttp(
+            "connection closed before the response was complete".to_string(),
+        ));
+    }
+    buf.extend_from_slice(&chunk[..n]);
+    Ok(())
+}
+
+fn too_large(limit: usize) -> F5Error {
+    F5Error::MalformedHttp(format!("the response is larger than {limit} bytes"))
+}
+
 /// Read and parse an HTTP/1.1 response from the transport.
 pub async fn read_response<T: Transport + ?Sized>(
     transport: &mut T,
 ) -> Result<HttpResponse, F5Error> {
     let mut acc: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 4096];
 
     // Read until we have the full header block (terminated by CRLFCRLF).
+    let mut searched = 0;
     let header_end = loop {
-        if let Some(pos) = find_subslice(&acc, b"\r\n\r\n") {
-            break pos;
+        if let Some(pos) = find_subslice(&acc[searched..], b"\r\n\r\n") {
+            break searched + pos;
         }
-        let n = transport
-            .recv(&mut chunk)
-            .await
-            .map_err(|e| F5Error::MalformedHttp(format!("recv failed: {}", e)))?;
-        if n == 0 {
-            return Err(F5Error::MalformedHttp(
-                "connection closed before headers complete".to_string(),
-            ));
-        }
-        acc.extend_from_slice(&chunk[..n]);
+        // The end may be split between two reads.
+        searched = acc.len().saturating_sub(3);
+        read_more(transport, &mut acc, MAX_HEAD).await?;
     };
 
     let header_block = String::from_utf8_lossy(&acc[..header_end]).to_string();
@@ -295,24 +323,21 @@ pub async fn read_response<T: Transport + ?Sized>(
     let mut body: Vec<u8> = acc[body_start..].to_vec();
 
     if let Some(len) = content_length {
+        if len > MAX_BODY {
+            return Err(too_large(MAX_BODY));
+        }
         while body.len() < len {
-            let n = transport
-                .recv(&mut chunk)
-                .await
-                .map_err(|e| F5Error::MalformedHttp(format!("recv body failed: {}", e)))?;
-            if n == 0 {
-                return Err(F5Error::MalformedHttp(format!(
-                    "connection closed after {} of {len} body bytes",
-                    body.len()
-                )));
-            }
-            body.extend_from_slice(&chunk[..n]);
+            read_more(transport, &mut body, MAX_BODY).await?;
         }
     } else if !is_chunked && body_carrying_status(status) {
         // No Content-Length and not chunked: the body runs until the server
         // closes the connection (common for HTTP/1.0-style F5 login pages). Read
         // to EOF and treat the close as the end of the body, not an error.
+        let mut chunk = [0u8; 4096];
         loop {
+            if body.len() > MAX_BODY {
+                return Err(too_large(MAX_BODY));
+            }
             match transport.recv(&mut chunk).await {
                 Ok(0) => {
                     wants_close = true;
@@ -452,6 +477,25 @@ mod tests {
         assert_eq!(cookies.len(), 2);
         assert!(cookies[0].contains("MRHSession=abc"));
         assert!(cookies[1].contains("F5_ST="));
+    }
+
+    #[tokio::test]
+    async fn a_response_past_the_size_limits_is_an_error() {
+        let head = "HTTP/1.1 200 OK\r\n";
+        for response in [
+            format!("{head}{}", "A: b\r\n".repeat(MAX_HEAD / 4)),
+            format!("{head}\r\n{}", "x".repeat(MAX_BODY + 5000)),
+            format!("{head}Content-Length: {}\r\n\r\n", MAX_BODY + 1),
+        ] {
+            let (mut client, mut server) = MemoryTransport::pair();
+            server.send(response.as_bytes()).await.unwrap();
+            // The server keeps the connection open and could send more.
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                read_response(&mut client),
+            );
+            assert!(read.await.expect("the client gives up").is_err());
+        }
     }
 
     #[tokio::test]
