@@ -367,7 +367,8 @@ fn tag_attr(attrs: &str, name: &str) -> Option<String> {
     let bytes = attrs.as_bytes();
     let mut i = 0;
     while i + name.len() <= bytes.len() {
-        if attrs[i..].starts_with(name) {
+        // Compare bytes: `i` can be inside a character that is not ASCII.
+        if bytes[i..].starts_with(name.as_bytes()) {
             // Must be a standalone attribute name: preceded by start/space, and
             // followed (after optional spaces) by '='.
             let prev_ok = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r');
@@ -456,6 +457,12 @@ mod tests {
     fn parse_profile_skips_non_vpn_favorites() {
         let xml = r#"<root><favorites type="OTHER"><favorite><params>nope</params></favorite></favorites><favorites type="VPN"><favorite><params>yes=1</params></favorite></favorites></root>"#;
         assert_eq!(parse_profile(xml).unwrap(), "yes=1");
+    }
+
+    #[test]
+    fn parse_profile_accepts_an_attribute_that_is_not_ascii() {
+        let xml = r#"<favorites caption="Zürich" type="VPN"><params>a=1</params></favorites>"#;
+        assert_eq!(parse_profile(xml).unwrap(), "a=1");
     }
 
     #[test]
