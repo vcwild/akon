@@ -175,6 +175,17 @@ fn parse_cidr(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
     (prefix <= 32).then_some((ip, prefix))
 }
 
+/// Whether one of `routes` holds the address `server`.
+fn routes_cover(routes: &[String], server: std::net::Ipv4Addr) -> bool {
+    routes
+        .iter()
+        .filter_map(|route| parse_cidr(route))
+        .any(|(dest, prefix)| {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            u32::from(dest) & mask == u32::from(server) & mask
+        })
+}
+
 /// Discover the host's current IPv4 default route as `(gateway, oif_index)` via
 /// netlink: the lowest-metric one that does not point at a `tun*` interface (a
 /// stale akon route). Used by full-tunnel mode to pin the VPN server's own
@@ -259,6 +270,7 @@ impl TunDevice for LinuxTun {
         // the file capability). See ADR 0001.
         let mut nl = NetlinkSocket::open()?;
         let ifindex = if_nametoindex(&dev)?;
+        self.plan.ifindex = Some(ifindex);
 
         // MTU.
         if let Some(mtu) = config.mtu {
@@ -307,14 +319,17 @@ impl TunDevice for LinuxTun {
             eprintln!("[tun-cfg] full_tunnel={full_tunnel}; split_routes={split_routes:?}");
         }
 
-        // --- Full-tunnel: route everything via the tun, but keep the encrypted
-        //     tunnel's own packets to the VPN server on the ORIGINAL default
-        //     gateway (otherwise they'd loop into the tun and the tunnel
-        //     collapses). Mirrors openconnect's vpnc-script. The 0/1 + 128/1
-        //     split-default trick overrides the default without deleting it.
-        if full_tunnel {
-            // 1) Pin the VPN server to the original gateway FIRST (before the
-            //    default is overridden) so the encrypted tunnel keeps flowing.
+        // --- Keep the way to the VPN server off the tun. ---
+        let server_in_tun = config
+            .server_ip
+            .as_deref()
+            .and_then(|server| server.parse().ok())
+            .is_some_and(|server| routes_cover(&split_routes, server));
+        if full_tunnel || server_in_tun {
+            // First of all, before a route sends the server's address into the
+            // tun: the encrypted tunnel's own packets stay on the ORIGINAL
+            // default gateway. Otherwise they loop into the tun and the tunnel
+            // collapses. Mirrors openconnect's vpnc-script.
             match original_default_route() {
                 Some((orig_gw, orig_oif)) => {
                     if debug {
@@ -347,7 +362,11 @@ impl TunDevice for LinuxTun {
             {
                 self.plan.extra_routes.push(format!("{server}/32"));
             }
-            // 2) Override the default with two /1 routes via the tun.
+        }
+
+        // --- Full tunnel: route everything via the tun. The 0/1 + 128/1
+        //     split-default trick overrides the default without deleting it.
+        if full_tunnel {
             for (dest, prefix) in [
                 (std::net::Ipv4Addr::new(0, 0, 0, 0), 1u8),
                 (std::net::Ipv4Addr::new(128, 0, 0, 0), 1u8),
@@ -481,7 +500,26 @@ impl Drop for LinuxTun {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_default_route, netmask_to_prefix, normalize_route};
+    use super::{is_default_route, netmask_to_prefix, normalize_route, routes_cover};
+
+    #[test]
+    fn a_split_route_can_hold_the_server() {
+        let routes =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|r| r.to_string()).collect() };
+        let server = std::net::Ipv4Addr::new(203, 0, 113, 10);
+
+        assert!(routes_cover(
+            &routes(&["10.0.0.0/8", "203.0.112.0/20"]),
+            server
+        ));
+        assert!(routes_cover(&routes(&["203.0.113.10"]), server));
+        assert!(routes_cover(&routes(&["0.0.0.0/0"]), server));
+        assert!(!routes_cover(
+            &routes(&["10.0.0.0/8", "203.0.114.0/24"]),
+            server
+        ));
+        assert!(!routes_cover(&[], server));
+    }
 
     #[test]
     fn netmask_conversions() {

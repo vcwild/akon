@@ -1059,11 +1059,9 @@ async fn run_data_plane(
 /// facts we actually care about.
 const DATA_LOG_EVERY: u64 = 500;
 
-/// How long a whole resume attempt may take.
+/// How long a whole resume attempt may take. It needs about 8 round trips, so it
+/// still works at 500 ms each.
 const RESUME_DEADLINE: Duration = Duration::from_secs(5);
-
-/// How long `/myvpn`, PPP and IPCP may take on a resume connection.
-const TUNNEL_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Why a resume did not switch the tunnel to a new connection.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1185,21 +1183,13 @@ async fn resume_session(ticket: ResumeTicket) -> Result<Resumed, ResumeError> {
             .connect()
             .await
             .map_err(|e| ResumeError::Failed(format!("connect: {e}")))?;
-        let up = tokio::time::timeout(
-            TUNNEL_DEADLINE,
-            open_tunnel(
-                transport.as_mut(),
-                &ticket.host,
-                &ticket.opts,
-                ticket.server_ip,
-            ),
+        let up = open_tunnel(
+            transport.as_mut(),
+            &ticket.host,
+            &ticket.opts,
+            ticket.server_ip,
         )
         .await
-        .map_err(|_| {
-            ResumeError::Failed(format!(
-                "/myvpn and PPP took longer than {TUNNEL_DEADLINE:?}"
-            ))
-        })?
         .map_err(|e| match e {
             F5Error::TunnelUpgradeRejected(status) => ResumeError::Refused {
                 status,
