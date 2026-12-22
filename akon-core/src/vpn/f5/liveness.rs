@@ -23,6 +23,10 @@ pub(crate) const ACK_CHECK: Duration = Duration::from_secs(1);
 /// How long sent data may wait for an acknowledgement.
 pub(crate) const ACK_STALL: Duration = Duration::from_secs(3);
 
+/// The longest clock tick of a kernel. The time since the last acknowledgement
+/// comes in whole ticks, so it can be off by one.
+const KERNEL_TICK: Duration = Duration::from_millis(10);
+
 /// How often to look at the received-byte counter.
 pub(crate) const SILENCE_CHECK: Duration = Duration::from_secs(5);
 
@@ -55,40 +59,53 @@ enum AckCheck {
 /// Tracks how long sent data has waited for an acknowledgement.
 #[derive(Debug, Default)]
 struct AckWatch {
+    wait: Option<Wait>,
+}
+
+/// A stretch of unacknowledged data.
+#[derive(Debug)]
+struct Wait {
     /// Since when the waiting data has gone without an acknowledgement, at the
     /// latest: the first send, or the check that last saw one arrive.
-    busy_since: Option<Instant>,
+    since: Instant,
+    /// The last check, or the first send before any check.
+    checked: Instant,
 }
 
 impl AckWatch {
     fn armed(&self) -> bool {
-        self.busy_since.is_some()
+        self.wait.is_some()
     }
 
     /// Start a stretch at `now`. Returns the time of the first check.
     fn arm(&mut self, now: Instant) -> Instant {
-        self.busy_since = Some(now);
+        self.wait = Some(Wait {
+            since: now,
+            checked: now,
+        });
         now + ACK_CHECK
     }
 
     fn disarm(&mut self) {
-        self.busy_since = None;
+        self.wait = None;
     }
 
     fn check(&mut self, now: Instant, state: SendState) -> AckCheck {
-        let Some(since) = self.busy_since else {
+        let Some(wait) = &mut self.wait else {
             return AckCheck::Idle;
         };
         if state.unacked == 0 {
             self.disarm();
             return AckCheck::Idle;
         }
-        let waited = now - since;
-        if state.since_last_ack < waited {
-            // An acknowledgement arrived since then. The data that waits now may
-            // be newer than it, so its wait counts from this check.
-            self.busy_since = Some(now);
-        } else if waited >= ACK_STALL {
+        if state.since_last_ack < now - wait.checked + KERNEL_TICK {
+            // An acknowledgement arrived since the last check. The data that
+            // waits now may be newer than it, so its wait counts from here.
+            wait.since = now;
+        }
+        wait.checked = now;
+        let waited = now - wait.since;
+        if waited >= ACK_STALL {
             self.disarm();
             return AckCheck::Stalled(waited);
         }
@@ -344,15 +361,15 @@ mod tests {
             ));
         }
 
-        // The last acknowledgement arrives at 60 s.
+        // The last acknowledgement arrives one clock tick before 60 s.
         for at in 60..63 {
             assert!(matches!(
-                ack.check(start + secs(at), waiting(10, secs(at - 60))),
+                ack.check(start + secs(at), waiting(10, secs(at - 60) + KERNEL_TICK)),
                 AckCheck::Again(_)
             ));
         }
         assert_eq!(
-            ack.check(start + secs(63), waiting(10, secs(3))),
+            ack.check(start + secs(63), waiting(10, secs(3) + KERNEL_TICK)),
             AckCheck::Stalled(secs(3))
         );
     }
@@ -378,6 +395,29 @@ mod tests {
         assert_eq!(
             ack.check(start + secs(4) + ms(5), waiting(0, ms(805))),
             AckCheck::Idle
+        );
+    }
+
+    #[test]
+    fn an_acknowledgement_within_a_clock_tick_of_the_send_counts() {
+        let start = Instant::now();
+        let mut ack = AckWatch::default();
+        ack.arm(start);
+        // The first frame is acknowledged at once. Another one goes out before
+        // the first check and is acknowledged at 3400 ms.
+        for at in 1..=3 {
+            assert!(
+                matches!(
+                    ack.check(start + secs(at), waiting(1, secs(at))),
+                    AckCheck::Again(_)
+                ),
+                "suspect at {at} s"
+            );
+        }
+        // It moves the wait to the first check only, however it is rounded.
+        assert_eq!(
+            ack.check(start + secs(4), waiting(1, secs(4))),
+            AckCheck::Stalled(secs(3))
         );
     }
 
