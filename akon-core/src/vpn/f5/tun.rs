@@ -204,21 +204,18 @@ fn netmask_to_prefix(mask: &str) -> Option<u8> {
     }
 }
 
-/// Normalize an F5 route string to a form `ip route` accepts. Converts
-/// `network/dotted-mask` to `network/prefix`; passes through CIDR and bare
-/// networks unchanged.
+/// Normalize an F5 route string to `network/prefix`. Converts a dotted mask to a
+/// prefix and clears the address bits outside it, because the kernel refuses a
+/// route that has any set. Passes a bare address and anything else unchanged.
 fn normalize_route(route: &str) -> String {
-    if let Some((net, mask)) = route.split_once('/') {
-        // Already a prefix (e.g. "10.0.0.0/8")?
-        if mask.parse::<u8>().is_ok() {
-            return route.to_string();
-        }
-        // Dotted mask -> prefix.
-        if let Some(prefix) = netmask_to_prefix(mask) {
-            return format!("{net}/{prefix}");
-        }
-    }
-    route.to_string()
+    let network = route.split_once('/').and_then(|(net, mask)| {
+        let prefix: u8 = mask.parse().ok().or_else(|| netmask_to_prefix(mask))?;
+        let host_bits = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
+        let addr = u32::from(net.parse::<std::net::Ipv4Addr>().ok()?);
+        let network = std::net::Ipv4Addr::from(addr & !host_bits);
+        (prefix <= 32).then(|| format!("{network}/{prefix}"))
+    });
+    network.unwrap_or_else(|| route.to_string())
 }
 
 /// Whether a (normalized) route is the IPv4 default route.
@@ -501,6 +498,14 @@ mod tests {
         assert_eq!(normalize_route("10.0.0.0/8"), "10.0.0.0/8");
         assert_eq!(normalize_route("0.0.0.0/0.0.0.0"), "0.0.0.0/0");
         assert_eq!(normalize_route("10.10.0.0/255.255.0.0"), "10.10.0.0/16");
+        assert_eq!(normalize_route("2001:db8::/32"), "2001:db8::/32");
+    }
+
+    #[test]
+    fn normalize_clears_the_bits_outside_the_prefix() {
+        assert_eq!(normalize_route("10.1.2.3/255.255.0.0"), "10.1.0.0/16");
+        assert_eq!(normalize_route("10.1.2.3/8"), "10.0.0.0/8");
+        assert!(is_default_route(&normalize_route("0.0.0.1/0")));
     }
 
     #[test]
