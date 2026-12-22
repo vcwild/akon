@@ -56,7 +56,8 @@ pub struct F5Options {
 }
 
 /// A single flat XML element discovered by the [scanner](scan_elements):
-/// its tag `name` and decoded text `content` (empty for self-closing tags).
+/// its tag `name` and decoded text `content` (empty for self-closing tags and
+/// for tags that hold other tags).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct XmlElement {
     name: String,
@@ -267,6 +268,13 @@ fn find_close_tag(haystack: &str, name: &str) -> Option<usize> {
     }
 }
 
+/// Whether `tag` starts with the closing tag `</name>`.
+fn closes(tag: &str, name: &str) -> bool {
+    tag.strip_prefix("</")
+        .and_then(|rest| rest.strip_prefix(name))
+        .is_some_and(|rest| rest.starts_with(['>', ' ', '\t', '\n', '\r']))
+}
+
 /// Return the decoded text of the first `<name>..</name>` element in `haystack`,
 /// or `None` if absent or self-closing.
 fn first_element_text(haystack: &str, name: &str) -> Option<String> {
@@ -281,7 +289,9 @@ fn first_element_text(haystack: &str, name: &str) -> Option<String> {
 ///
 /// This is intentionally shallow: it does not build a tree. For the flat F5
 /// options document that is exactly what is needed — every leaf element under
-/// `<object>` is yielded once. Nested elements are still yielded individually.
+/// `<object>` is yielded once. Nested elements are still yielded individually,
+/// and the tags around them have no text of their own. Copying the inner tags as
+/// text would let a small document of nested tags fill the memory.
 fn scan_elements(xml: &str) -> Vec<XmlElement> {
     let bytes = xml.as_bytes();
     let mut out = Vec::new();
@@ -334,28 +344,20 @@ fn scan_elements(xml: &str) -> Vec<XmlElement> {
             continue;
         }
 
-        // Non-self-closing: capture text up to the matching close tag.
+        // Text that runs up to the matching close tag is the content.
         let body = &xml[tag_end..];
-        match find_close_tag(body, name) {
-            Some(close_off) => {
-                let content = decode_entities(&body[..close_off]);
-                out.push(XmlElement {
-                    name: name.to_string(),
-                    content,
-                });
-                // Advance just past the open tag so nested elements are also
-                // scanned (the F5 docs are flat, but this keeps the scan robust).
-                i = tag_end;
-            }
-            None => {
-                // No matching close tag; treat as empty and move on.
-                out.push(XmlElement {
-                    name: name.to_string(),
-                    content: String::new(),
-                });
-                i = tag_end;
-            }
-        }
+        let content = body
+            .find('<')
+            .filter(|lt| closes(&body[*lt..], name))
+            .map(|lt| decode_entities(&body[..lt]))
+            .unwrap_or_default();
+        out.push(XmlElement {
+            name: name.to_string(),
+            content,
+        });
+        // Advance just past the open tag so nested elements are also scanned
+        // (the F5 docs are flat, but this keeps the scan robust).
+        i = tag_end;
     }
 
     out
@@ -592,6 +594,13 @@ mod tests {
         assert_eq!(opts.session_id.as_deref(), Some("S"));
         assert_eq!(opts.ur_z.as_deref(), Some("Z"));
         assert!(opts.ipv4);
+    }
+
+    #[test]
+    fn nested_tags_are_not_copied_as_text() {
+        let elements = scan_elements("<a><a><b>text</b></a>");
+        let texts: Vec<&str> = elements.iter().map(|el| el.content.as_str()).collect();
+        assert_eq!(texts, ["", "", "text"]);
     }
 
     #[test]
