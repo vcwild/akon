@@ -1,45 +1,22 @@
-//! Integration tests for status command output
-//!
-//! These tests verify what `akon vpn status` reports when no session is
-//! recorded.
+//! What `akon vpn status` reports when no session is recorded.
 
-use std::fs;
 use std::process::Command;
-
-/// Helper to cleanup test state file
-fn cleanup_state_file(name: &str) {
-    let _ = fs::remove_file(format!("/tmp/{}.json", name));
-}
+use tempfile::TempDir;
 
 #[test]
-#[ignore] // Requires release binary and serial execution
-fn test_status_command_shows_disconnected_when_no_state_file() {
-    // Ensure no state file exists
-    cleanup_state_file("akon_vpn_state_disconnect");
-
-    // Run status command
-    let output = Command::new("cargo")
-        .args(["run", "--", "vpn", "status"])
-        .env("AKON_STATE_FILE", "/tmp/akon_vpn_state_disconnect.json")
+fn status_reports_not_connected_without_a_session() {
+    let dir = TempDir::new().expect("create temp dir");
+    let output = Command::new(env!("CARGO_BIN_EXE_akon"))
+        .args(["vpn", "status"])
+        .env("AKON_STATE_FILE", dir.path().join("state.json"))
+        .env("XDG_DATA_HOME", dir.path())
+        .env("NO_COLOR", "1")
         .output()
-        .expect("Failed to execute command");
-
+        .expect("run akon vpn status");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{}{}", stdout, stderr);
-
-    // Verify exit code is 1 (not connected)
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "Expected exit code 1 for not connected"
-    );
-
-    // Verify disconnected message
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
     assert!(
-        combined.contains("Not connected"),
-        "Should show Not connected status"
+        stdout.contains("inactive (dead) (not connected)"),
+        "{stdout}"
     );
-
-    println!("✓ Test passed: Status command shows Not connected when no state file");
 }
