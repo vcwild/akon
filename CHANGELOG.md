@@ -59,8 +59,9 @@ wording and exit codes in the breaking changes below.
   65 s.
 - **Session resume.** akon resumes the same session over a new connection,
   usually in about 30 ms. The tun device, the routes and DNS stay in place.
-  akon logs in again only when the server refuses the resume. It stops after
-  15 failed attempts in a row.
+  akon logs in again only when the server refuses the resume. The gap between
+  logins starts at 35 s and doubles up to 5 minutes. akon stops after 15 failed
+  attempts in a row.
 - **Network watch.** akon follows the physical network through rtnetlink.
   While the network is down, recovery waits. When the network comes back, akon
   restores the route to the VPN server. Then it resumes at once after a fault,
@@ -70,6 +71,8 @@ wording and exit codes in the breaking changes below.
 - **Supervisor state.** The supervisor writes its phase and a heartbeat to the
   state file, and `akon vpn status` reports them. `akon vpn on` replaces a
   frozen supervisor without `--force`.
+- **One akon at a time.** A supervisor holds a lock from before its login until
+  it exits. A second `akon vpn on` says that akon already connects, and stops.
 - **Clean stop on SIGTERM.** `akon vpn off` asks the supervisor to stop, and
   the supervisor logs out of the VPN session. After 15 s, `akon vpn off` stops
   the supervisor by force and restores the host network itself.
@@ -99,6 +102,14 @@ wording and exit codes in the breaking changes below.
 
 ### Fixed
 
+- **`akon vpn off` during a connect.** It said that no VPN was active, and the
+  VPN came up afterwards. It now stops the akon that connects.
+- **Ctrl-C and `akon vpn off` during a login.** They waited for the login to
+  end. They now end it at once.
+- **Reused PID.** `akon vpn off` could stop another program that had the PID of
+  an akon that died.
+- **Keepalive replies.** Each Echo-Reply to the server carried a wrong magic
+  number and one byte too many.
 - **Logout.** akon sent the logout inside the tunnel, where the server ignores
   it. Each stop left the session open on the server. akon now logs out over a
   new connection.

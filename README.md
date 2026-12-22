@@ -178,7 +178,7 @@ akon vpn status
 | `inactive (dead)` | no session | 1 |
 | `inactive (stale)` | the process died; `akon vpn off` cleans up | 2 |
 
-`akon vpn on` reads the same verdict. While akon recovers, it asks the supervisor to try again now. When the supervisor is frozen, it replaces it without `--force`. When recovery gives up, akon writes `last-stop.json` next to `vpn.log` and sends one desktop notification through `notify-send` when that command is installed (libnotify on Fedora, libnotify-bin on Ubuntu and Debian).
+`akon vpn on` reads the same verdict. While akon recovers, it asks the supervisor to try again now. While another akon still connects, it says so and stops, because one akon at a time may be in charge. When the supervisor is frozen, it replaces it without `--force`. When recovery gives up, akon writes `last-stop.json` next to `vpn.log` and sends one desktop notification through `notify-send` when that command is installed (libnotify on Fedora, libnotify-bin on Ubuntu and Debian).
 
 ### 4. Disconnect
 
@@ -329,7 +329,8 @@ The gated test `recovery_netns_tests` runs the real `akon vpn on` against the F5
 test server in a private network namespace, with no root. It drops the tunnel
 connection under traffic and while idle, deletes the server route, and moves the
 host to a new address. Each time, traffic must flow again within 5 s on the same
-tun. It needs `ip`, `nft`, `nsenter`, `ss` and `python3`:
+tun. It also overlaps `akon vpn on` with a second `akon vpn on` and with `akon vpn
+off`. It needs `ip`, `nft`, `nsenter`, `ss` and `python3`:
 
 ```bash
 AKON_RUN_TUN_TESTS=1 cargo test --workspace --features test-actors --test recovery_netns_tests
@@ -472,11 +473,29 @@ akon/
 │   └── tests/          # Unit tests
 ├── src/                # CLI application
 │   ├── cli/            # Command implementations
+│   │   ├── lock.rs     # One akon at a time
 │   │   ├── setup.rs    # Setup command
 │   │   └── vpn.rs      # VPN commands (on/off/status)
 │   └── main.rs         # Entry point
-└── tests/              # Integration tests
+├── tests/              # Integration tests
+└── verification/       # TLA+ models and Lean proofs
 ```
+
+### Models and proofs
+
+The recovery runs several tasks at the same time, so models check the orders that a
+test rarely reaches. CI runs both checks:
+
+```bash
+# TLA+ models of recovery and of overlapping vpn commands (needs Java and Python)
+python3 verification/check.py
+
+# Lean proof of the retry rules, and the traces that tie it to the Rust code
+verification/lean/check.sh
+```
+
+`.claude/skills/verify-recovery/SKILL.md` lists the code that each model covers, and
+how to update a model after a change.
 
 ### Test Coverage
 
