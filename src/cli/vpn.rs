@@ -1911,7 +1911,7 @@ mod supervisor_tests {
         async fn connect(&self) -> std::io::Result<Box<dyn Transport>> {
             self.tries.fetch_add(1, Ordering::SeqCst);
             if !self.up.load(Ordering::SeqCst) {
-                return Err(std::io::ErrorKind::NetworkUnreachable.into());
+                return Err(std::io::Error::from_raw_os_error(libc::ENETUNREACH));
             }
             ActorFactory::new(Arc::clone(&self.actor)).connect().await
         }
