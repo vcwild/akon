@@ -115,25 +115,32 @@ mod imp {
             config.server.bright_yellow()
         );
 
-        let _child = child_cmd.spawn().map_err(|e| {
+        // The child's own lines start here; an early exit reports the last one.
+        let log_start = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        let mut child = child_cmd.spawn().map_err(|e| {
             AkonError::Vpn(VpnError::ConnectionFailed {
                 reason: format!("Failed to spawn background VPN process: {e}"),
             })
         })?;
-        // Note: we intentionally do NOT call child.wait() — we want it to
-        // continue running after this function returns.
+        // The child keeps running after this function returns; `try_wait`
+        // below only notices when it exits before reporting.
 
         // Poll for the ready file (bounded: 60 s). The child writes it once
         // Connected or on failure.
         let timeout = Duration::from_secs(60);
         let start = Instant::now();
         let ready = loop {
+            if let Ok(content) = fs::read_to_string(&ready_file) {
+                break Some(content);
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                // The child may have written its result just before exiting.
+                break Some(fs::read_to_string(&ready_file).unwrap_or_else(|_| {
+                    format!("FAIL\t{}", early_exit_reason(&log_path, log_start, status))
+                }));
+            }
             if start.elapsed() >= timeout {
                 break None;
-            }
-            if let Ok(content) = fs::read_to_string(&ready_file) {
-                let _ = fs::remove_file(&ready_file);
-                break Some(content);
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         };
@@ -183,6 +190,36 @@ mod imp {
                 ),
             })),
         }
+    }
+
+    /// Why the child exited before it reported: the last line it wrote to the
+    /// log, without its timestamp.
+    fn early_exit_reason(
+        log_path: &std::path::Path,
+        log_start: u64,
+        status: std::process::ExitStatus,
+    ) -> String {
+        let written = fs::read(log_path).unwrap_or_default();
+        let tail = written.get(log_start as usize..).unwrap_or_default();
+        let tail = String::from_utf8_lossy(tail);
+        match tail.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+            Some(line) => super::strip_log_time(line).to_string(),
+            None => format!(
+                "the VPN process exited ({status}); check logs at {}",
+                log_path.display()
+            ),
+        }
+    }
+}
+
+/// A log line without the leading timestamp that the background log adds.
+#[cfg(target_os = "linux")]
+fn strip_log_time(line: &str) -> &str {
+    match line.split_once(' ') {
+        Some((time, rest)) if time.len() >= 20 && time.as_bytes().get(10) == Some(&b'T') => {
+            rest.trim_start()
+        }
+        _ => line,
     }
 }
 
@@ -264,5 +301,19 @@ mod tests {
             ip: "1.2.3.4".into(),
             device: "tun0".into(),
         });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn strip_log_time_drops_only_the_timestamp() {
+        assert_eq!(
+            strip_log_time("2026-12-22T14:54:39.190+01:00 Keyring error: PIN not found"),
+            "Keyring error: PIN not found"
+        );
+        assert_eq!(
+            strip_log_time("2026-12-22T14:54:39.189+01:00  INFO akon: loaded"),
+            "INFO akon: loaded"
+        );
+        assert_eq!(strip_log_time("Keyring error: x"), "Keyring error: x");
     }
 }

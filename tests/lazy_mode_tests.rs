@@ -3,7 +3,11 @@
 //! These tests verify that running `akon` without arguments respects the
 //! `lazy_mode` flag from the user configuration as described in the README.
 
-use std::{fs, process::Command};
+use std::{
+    fs,
+    process::Command,
+    time::{Duration, Instant},
+};
 use tempfile::TempDir;
 
 const AKON_BINARY: &str = "target/debug/akon";
@@ -31,6 +35,7 @@ fn test_lazy_mode_disabled_shows_help() {
         .env("AKON_STATE_FILE", &state_path)
         .env("NO_COLOR", "1")
         .env("DBUS_SESSION_BUS_ADDRESS", NO_SESSION_BUS)
+        .env("XDG_DATA_HOME", temp_dir.path())
         .output()
         .expect("failed to run akon binary");
 
@@ -57,11 +62,13 @@ fn test_lazy_mode_enabled_invokes_vpn_on() {
     write_config(&temp_dir, true);
     let state_path = temp_dir.path().join("state.json");
 
+    let started = Instant::now();
     let output = Command::new(AKON_BINARY)
         .env("AKON_CONFIG_DIR", temp_dir.path())
         .env("AKON_STATE_FILE", &state_path)
         .env("NO_COLOR", "1")
         .env("DBUS_SESSION_BUS_ADDRESS", NO_SESSION_BUS)
+        .env("XDG_DATA_HOME", temp_dir.path())
         .output()
         .expect("failed to run akon binary");
 
@@ -71,6 +78,13 @@ fn test_lazy_mode_enabled_invokes_vpn_on() {
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // The background child fails on the keyring at once; the parent must
+    // report it then, not after its 60 s wait for the child to connect.
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "lazy mode took {:?} to report a missing keyring entry, stderr: {stderr}",
+        started.elapsed()
+    );
     // With the native backend, lazy mode fails on a missing prerequisite —
     // typically the keyring credentials or the connection itself (never
     // "openconnect not installed", which no longer exists).
