@@ -134,3 +134,45 @@ mod tests {
         assert_eq!(result.unwrap_err(), OtpError::InvalidBase32);
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn a_secret_decodes_however_it_is_spaced_padded_or_cased(
+            secret in vec(any::<u8>(), 0..40),
+            group in 1usize..6,
+            padded in any::<bool>(),
+            lower in any::<bool>(),
+        ) {
+            let mut text = data_encoding::BASE32.encode(&secret);
+            if !padded {
+                text = text.trim_end_matches('=').to_string();
+            }
+            if lower {
+                text = text.to_lowercase();
+            }
+            let letters: Vec<char> = text.chars().collect();
+            let groups: Vec<String> = letters.chunks(group).map(|g| g.iter().collect()).collect();
+            prop_assert_eq!(decode_base32(&groups.join(" ")), Ok(secret));
+        }
+
+        #[test]
+        fn any_base32_characters_of_a_possible_length_are_a_secret(
+            text in "[A-Z2-7]{0,40}"
+                .prop_filter("a length base32 can have", |t| ![1, 3, 6].contains(&(t.len() % 8))),
+        ) {
+            let length = decode_base32(&text).map(|secret| secret.len());
+            prop_assert_eq!(length, Ok(text.len() * 5 / 8));
+        }
+
+        #[test]
+        fn no_text_panics_the_decoder(text in any::<String>()) {
+            let _ = decode_base32(&text);
+        }
+    }
+}

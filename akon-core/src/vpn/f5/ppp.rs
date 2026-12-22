@@ -1381,3 +1381,229 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    fn control_proto() -> impl Strategy<Value = u16> {
+        prop_oneof![Just(PPP_LCP), Just(PPP_IPCP), Just(PPP_IP6CP)]
+    }
+
+    fn configure_packet() -> impl Strategy<Value = NcpPacket> {
+        // An option length byte covers its own 2-byte header.
+        let option = (any::<u8>(), vec(any::<u8>(), 0..=253))
+            .prop_map(|(tag, data)| NcpOption { tag, data });
+        let code = CONFREQ..=CONFREJ;
+        (control_proto(), code, any::<u8>(), vec(option, 0..6)).prop_map(
+            |(proto, code, id, options)| NcpPacket {
+                proto,
+                code,
+                id,
+                options,
+            },
+        )
+    }
+
+    /// An LCP Echo frame as RFC 1661 section 5.8 lays it out.
+    fn echo_frame(code: u8, id: u8, magic: u32, data: &[u8]) -> Vec<u8> {
+        let length = (8 + data.len()) as u16;
+        let mut frame = vec![0xff, 0x03, 0xc0, 0x21, code, id];
+        frame.extend(length.to_be_bytes());
+        frame.extend(magic.to_be_bytes());
+        frame.extend(data);
+        frame
+    }
+
+    /// A frame a peer may send: well formed, almost well formed, or noise.
+    fn peer_frame() -> impl Strategy<Value = Vec<u8>> {
+        let tag = prop_oneof![
+            Just(LCP_MRU),
+            Just(IPCP_IPADDR),
+            Just(IPCP_DNS1),
+            Just(IPCP_DNS2),
+            any::<u8>()
+        ];
+        let option = (tag, vec(any::<u8>(), 0..6)).prop_map(|(tag, data)| NcpOption { tag, data });
+        let control = (control_proto(), 0u8..13, 0u8..6, vec(option, 0..4))
+            .prop_map(|(proto, code, id, options)| {
+                build_ncp_frame(&NcpPacket {
+                    proto,
+                    code,
+                    id,
+                    options,
+                })
+            })
+            .boxed();
+        prop_oneof![
+            4 => control.clone(),
+            1 => (control, any::<prop::sample::Index>(), any::<u8>()).prop_map(|(mut f, at, b)| {
+                let at = at.index(f.len());
+                f[at] = b;
+                f
+            }),
+            1 => vec(any::<u8>(), 0..40),
+            1 => (any::<u8>(), any::<u32>(), vec(any::<u8>(), 0..400))
+                .prop_map(|(id, magic, data)| echo_frame(ECHOREQ, id, magic, &data)),
+        ]
+    }
+
+    /// How a server treats a DNS option of our IPCP request.
+    #[derive(Debug, Clone, Copy)]
+    enum Dns {
+        Offer([u8; 4]),
+        Reject,
+    }
+
+    fn dns() -> impl Strategy<Value = Dns> {
+        prop_oneof![any::<[u8; 4]>().prop_map(Dns::Offer), Just(Dns::Reject)]
+    }
+
+    /// The answer of an RFC 1661 server to our IPCP request: reject what it does
+    /// not know, else correct what it disagrees with, else accept.
+    fn answer_ipcp(request: &NcpPacket, ip: [u8; 4], dns: [Dns; 2]) -> NcpPacket {
+        let wanted = |tag: u8| match tag {
+            IPCP_IPADDR => Dns::Offer(ip),
+            IPCP_DNS1 => dns[0],
+            _ => dns[1],
+        };
+        let mut rejected = Vec::new();
+        let mut corrected = Vec::new();
+        for option in &request.options {
+            match wanted(option.tag) {
+                Dns::Reject => rejected.push(option.clone()),
+                Dns::Offer(value) if option.data != value => {
+                    corrected.push(NcpOption::new(option.tag, value))
+                }
+                Dns::Offer(_) => {}
+            }
+        }
+        let (code, options) = match (rejected.is_empty(), corrected.is_empty()) {
+            (false, _) => (CONFREJ, rejected),
+            (true, false) => (CONFNAK, corrected),
+            (true, true) => (CONFACK, request.options.clone()),
+        };
+        NcpPacket {
+            code,
+            options,
+            ..request.clone()
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_built_configure_packet_parses_back_with_or_without_the_address_prefix(
+            packet in configure_packet(),
+        ) {
+            let frame = build_ncp_frame(&packet);
+            prop_assert_eq!(parse_ppp_frame(&frame[2..]), Ok(packet.clone()));
+            prop_assert_eq!(parse_ppp_frame(&frame), Ok(packet));
+        }
+
+        #[test]
+        fn an_echo_request_carries_its_magic_number_and_data_unchanged(
+            id in any::<u8>(),
+            magic in any::<u32>(),
+            data in vec(any::<u8>(), 0..400),
+        ) {
+            prop_assert_eq!(
+                build_ncp_frame(&lcp_echo_request(id, magic, &data)),
+                echo_frame(ECHOREQ, id, magic, &data)
+            );
+        }
+
+        #[test]
+        fn an_echo_request_is_answered_with_our_magic_number_and_its_data(
+            id in any::<u8>(),
+            theirs in any::<u32>(),
+            data in vec(any::<u8>(), 0..400),
+        ) {
+            let mut negotiator = PppNegotiator::new();
+            negotiator.start();
+            prop_assert_eq!(
+                negotiator.on_frame(&echo_frame(ECHOREQ, id, theirs, &data)),
+                Ok(vec![echo_frame(ECHOREP, id, negotiator.magic(), &data)])
+            );
+        }
+
+        #[test]
+        fn parsing_never_panics_and_finds_no_more_bytes_than_the_frame_has(
+            frame in prop_oneof![vec(any::<u8>(), 0..60), peer_frame()],
+        ) {
+            if let Ok(packet) = parse_ppp_frame(&frame) {
+                let options: usize = packet.options.iter().map(|o| o.data.len() + 1).sum();
+                prop_assert!(options < frame.len());
+            }
+        }
+
+        #[test]
+        fn any_peer_messages_get_at_most_two_well_formed_answers_each(
+            frames in vec(peer_frame(), 0..40),
+        ) {
+            let mut negotiator = PppNegotiator::new();
+            negotiator.start();
+            for frame in frames {
+                let answers = negotiator.on_frame(&frame).unwrap_or_default();
+                prop_assert!(answers.len() <= 2);
+                for answer in answers {
+                    prop_assert!(parse_ppp_frame(&answer).is_ok(), "{answer:02x?}");
+                }
+                prop_assert!((576..=1500).contains(&negotiator.negotiated_mtu()));
+            }
+        }
+
+        #[test]
+        fn a_server_that_follows_the_rules_brings_the_tunnel_up_with_its_own_addresses(
+            ip in any::<[u8; 4]>().prop_filter("a real address", |ip| *ip != [0; 4]),
+            dns in [dns(), dns()],
+            server_asks_first in any::<bool>(),
+            ipcp_request_before in 0usize..4,
+        ) {
+            let request = |proto| build_ncp_frame(&NcpPacket {
+                proto,
+                code: CONFREQ,
+                id: 1,
+                options: Vec::new(),
+            });
+            let mut negotiator = PppNegotiator::new();
+            let ours = parse_ppp_frame(&negotiator.start()[0]).unwrap();
+            let accept = build_ncp_frame(&NcpPacket { code: CONFACK, ..ours });
+            let lcp = match server_asks_first {
+                true => [request(PPP_LCP), accept],
+                false => [accept, request(PPP_LCP)],
+            };
+            let mut answers = Vec::new();
+            for frame in lcp {
+                answers = negotiator.on_frame(&frame).unwrap();
+            }
+
+            // One round may reject, one may correct, and the last accepts.
+            for round in 0..4 {
+                if round == ipcp_request_before {
+                    negotiator.on_frame(&request(PPP_IPCP)).unwrap();
+                }
+                let ours = answers
+                    .iter()
+                    .map(|frame| parse_ppp_frame(frame).unwrap())
+                    .find(|packet| packet.proto == PPP_IPCP && packet.code == CONFREQ);
+                if let Some(ours) = ours {
+                    let answer = answer_ipcp(&ours, ip, dns);
+                    answers = negotiator.on_frame(&build_ncp_frame(&answer)).unwrap();
+                }
+            }
+
+            let offered: Vec<[u8; 4]> = dns
+                .iter()
+                .filter_map(|dns| match dns {
+                    Dns::Offer(value) if *value != [0; 4] => Some(*value),
+                    _ => None,
+                })
+                .collect();
+            prop_assert_eq!(negotiator.phase(), PppPhase::Up);
+            prop_assert_eq!(negotiator.negotiated_ipv4(), Some(ip));
+            prop_assert_eq!(negotiator.dns_servers(), offered);
+        }
+    }
+}

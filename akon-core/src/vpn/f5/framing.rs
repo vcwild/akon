@@ -501,3 +501,156 @@ mod tests {
         assert_eq!(hdlc_deframe(&framed), Err(F5Error::HdlcFcsInvalid));
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    /// The largest frame on the wire: a header and a 16-bit payload length.
+    const LARGEST_FRAME: usize = F5_ENCAP_LEN + u16::MAX as usize;
+
+    fn payloads() -> impl Strategy<Value = Vec<Vec<u8>>> {
+        vec(vec(any::<u8>(), 0..80), 0..8)
+    }
+
+    fn wire(payloads: &[Vec<u8>]) -> Vec<u8> {
+        payloads.iter().flat_map(|p| f5_encap(p)).collect()
+    }
+
+    /// Push `stream` in reads of the given sizes, used in turn.
+    fn push_in_reads(
+        deframer: &mut F5Deframer,
+        mut stream: &[u8],
+        reads: &[usize],
+    ) -> Result<Vec<Vec<u8>>, F5Error> {
+        let mut frames = Vec::new();
+        for size in reads.iter().cycle() {
+            if stream.is_empty() {
+                break;
+            }
+            let (read, rest) = stream.split_at((*size).min(stream.len()));
+            frames.extend(deframer.push(read)?);
+            stream = rest;
+        }
+        Ok(frames)
+    }
+
+    /// Bytes that often look like frames: whole ones, cut ones and plain noise.
+    fn noise() -> impl Strategy<Value = Vec<u8>> {
+        let piece = prop_oneof![
+            vec(any::<u8>(), 0..20),
+            vec(any::<u8>(), 0..20).prop_map(|p| f5_encap(&p)),
+            any::<u16>().prop_map(|len| [F5_ENCAP_MAGIC.to_be_bytes(), len.to_be_bytes()].concat()),
+        ];
+        vec(piece, 0..8).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest! {
+        #[test]
+        fn the_same_frames_come_out_however_the_stream_is_split(
+            payloads in payloads(),
+            reads in vec(1usize..50, 1..8),
+        ) {
+            let frames = push_in_reads(&mut F5Deframer::new(), &wire(&payloads), &reads);
+            prop_assert_eq!(frames, Ok(payloads));
+        }
+
+        #[test]
+        fn the_deframer_agrees_with_the_one_shot_decoder_on_any_bytes(
+            stream in noise(),
+            reads in vec(1usize..50, 1..8),
+        ) {
+            let mut deframer = F5Deframer::new();
+            let frames = push_in_reads(&mut deframer, &stream, &reads);
+            match f5_decap(&stream) {
+                Ok(expected) => {
+                    prop_assert_eq!(frames, Ok(expected));
+                    prop_assert!(deframer.pending.is_empty());
+                }
+                Err(F5Error::TruncatedFrame { have, .. }) => {
+                    prop_assert!(frames.is_ok());
+                    prop_assert_eq!(deframer.pending.len(), have);
+                }
+                Err(e) => prop_assert_eq!(frames, Err(e)),
+            }
+        }
+
+        #[test]
+        fn a_bad_header_is_reported_and_the_next_read_starts_clean(
+            before in payloads(),
+            magic in any::<u16>().prop_filter("a bad magic", |m| *m != F5_ENCAP_MAGIC),
+            len in any::<u16>(),
+            after in payloads(),
+        ) {
+            let mut deframer = F5Deframer::new();
+            prop_assert_eq!(deframer.push(&wire(&before)), Ok(before));
+            let header = [magic.to_be_bytes(), len.to_be_bytes()].concat();
+
+            prop_assert_eq!(deframer.push(&header), Err(F5Error::BadEncapMagic(magic)));
+            prop_assert_eq!(deframer.push(&wire(&after)), Ok(after));
+        }
+
+        #[test]
+        fn hdlc_gives_back_any_payload_under_any_control_character_map(
+            payload in vec(any::<u8>(), 0..200),
+            asyncmap in any::<u32>(),
+        ) {
+            let framed = hdlc_frame(&payload, asyncmap);
+            for byte in &framed[1..framed.len() - 1] {
+                prop_assert_ne!(*byte, HDLC_FLAG);
+                prop_assert!(*byte >= 0x20 || asyncmap >> *byte & 1 == 0, "bare {byte:#x}");
+            }
+            prop_assert_eq!(hdlc_deframe(&framed), Ok(payload));
+        }
+
+        #[test]
+        fn hdlc_rejects_a_frame_with_any_one_bit_flipped(
+            payload in vec(any::<u8>(), 1..200),
+            at in any::<prop::sample::Index>(),
+            bit in 0u32..8,
+        ) {
+            // Flip the bit under the escaping, as a fault before framing would.
+            let mut bytes = payload.clone();
+            bytes.extend((fcs16(&payload) ^ 0xffff).to_le_bytes());
+            let at = at.index(bytes.len());
+            bytes[at] ^= 1 << bit;
+            let mut framed = vec![HDLC_FLAG];
+            for byte in bytes {
+                hdlc_push(&mut framed, byte, ASYNCMAP_LCP);
+            }
+            framed.push(HDLC_FLAG);
+
+            prop_assert_eq!(hdlc_deframe(&framed), Err(F5Error::HdlcFcsInvalid));
+        }
+
+        #[test]
+        fn hdlc_never_panics_on_any_bytes(bytes in vec(any::<u8>(), 0..200)) {
+            if let Ok(payload) = hdlc_deframe(&bytes) {
+                prop_assert!(payload.len() + 2 <= bytes.len());
+            }
+        }
+    }
+
+    proptest! {
+        // Each case moves up to 260 kB, so fewer cases keep this quick.
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn the_deframer_never_holds_more_than_one_frame(
+            lengths in vec(prop_oneof![any::<u16>(), Just(u16::MAX)], 1..5),
+            read in 1usize..20_000,
+        ) {
+            let stream: Vec<u8> = lengths
+                .iter()
+                .flat_map(|len| f5_encap(&vec![0; usize::from(*len)]))
+                .collect();
+            let mut deframer = F5Deframer::new();
+            for bytes in stream.chunks(read) {
+                deframer.push(bytes).unwrap();
+                prop_assert!(deframer.pending.len() < LARGEST_FRAME);
+            }
+        }
+    }
+}

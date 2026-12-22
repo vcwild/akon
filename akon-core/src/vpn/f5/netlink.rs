@@ -1221,3 +1221,187 @@ mod tests {
         assert_eq!(interface_ipv4("akon-no-such-iface0"), None);
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    fn address() -> impl Strategy<Value = Ipv4Addr> {
+        any::<[u8; 4]>().prop_map(Ipv4Addr::from)
+    }
+
+    /// The kind, flags, sequence number and body of a message.
+    type Parts = (u16, u16, u32, Vec<u8>);
+
+    fn message() -> impl Strategy<Value = Parts> {
+        (
+            any::<u16>(),
+            any::<u16>(),
+            any::<u32>(),
+            vec(any::<u8>(), 0..60),
+        )
+    }
+
+    fn build(messages: &[Parts]) -> Vec<u8> {
+        messages
+            .iter()
+            .flat_map(|(kind, flags, seq, body)| build_nlmsg(*kind, *flags, *seq, body))
+            .collect()
+    }
+
+    /// A message the parsers look at, with a body that is close to a real one.
+    fn news() -> impl Strategy<Value = Vec<u8>> {
+        let kind = prop_oneof![
+            Just(RTM_NEWLINK),
+            Just(RTM_DELLINK),
+            Just(RTM_NEWADDR),
+            Just(RTM_DELADDR),
+            Just(RTM_NEWROUTE),
+            Just(RTM_DELROUTE),
+            any::<u16>(),
+        ];
+        let family = prop_oneof![Just(AF_INET), any::<u8>()];
+        let attrs = vec((0u16..32, vec(any::<u8>(), 0..10)), 0..6);
+        (kind, family, vec(any::<u8>(), 0..20), attrs).prop_map(|(kind, family, head, attrs)| {
+            let mut body = vec![family];
+            body.extend(head);
+            for (attr, payload) in attrs {
+                push_rtattr(&mut body, attr, &payload);
+            }
+            build_nlmsg(kind, 0, 1, &body)
+        })
+    }
+
+    /// Run every parser over `buf`.
+    fn parse_all(buf: &[u8]) {
+        let whole = std::iter::once(buf);
+        let found = messages(buf).unwrap_or_default();
+        for msg in whole.chain(found.iter().map(|msg| msg.bytes)) {
+            let _ = parse_route(msg).and_then(|route| route.as_default());
+            let _ = parse_link_usable(msg);
+            let _ = parse_address(msg);
+        }
+        concerns_other(buf, 1);
+    }
+
+    proptest! {
+        #[test]
+        fn a_buffer_splits_back_into_the_messages_it_was_built_from(
+            built in vec(message(), 0..6),
+        ) {
+            let buf = build(&built);
+            let found: Vec<Parts> = messages(&buf)
+                .unwrap()
+                .into_iter()
+                .map(|msg| (msg.kind, msg.flags, msg.seq, msg.bytes[16..].to_vec()))
+                .collect();
+            prop_assert_eq!(found, built);
+        }
+
+        #[test]
+        fn a_cut_buffer_gives_only_whole_messages_or_an_error(
+            built in vec(message(), 1..5),
+            cut in any::<prop::sample::Index>(),
+        ) {
+            let buf = build(&built);
+            let whole = messages(&buf).unwrap();
+            if let Ok(found) = messages(&buf[..cut.index(buf.len())]) {
+                prop_assert_eq!(&found[..], &whole[..found.len()]);
+            }
+        }
+
+        #[test]
+        fn attributes_read_back_as_they_were_written(
+            words in 0usize..5,
+            attrs in vec((any::<u16>(), vec(any::<u8>(), 0..20)), 0..6),
+        ) {
+            // Every family header is a multiple of 4 bytes.
+            let start = words * 4;
+            let mut msg = vec![0; start];
+            for (kind, payload) in &attrs {
+                push_rtattr(&mut msg, *kind, payload);
+            }
+            let found: Vec<(u16, Vec<u8>)> = attributes(&msg, start)
+                .into_iter()
+                .map(|(kind, payload)| (kind, payload.to_vec()))
+                .collect();
+            prop_assert_eq!(found, attrs);
+        }
+
+        #[test]
+        fn no_bytes_panic_or_hang_the_parsers(
+            noise in vec(any::<u8>(), 0..100),
+            mut news in vec(news(), 1..4).prop_map(|n| n.concat()),
+            cut in any::<prop::sample::Index>(),
+            damage in vec((any::<prop::sample::Index>(), any::<u8>()), 1..4),
+        ) {
+            parse_all(&noise);
+            parse_all(&news);
+            parse_all(&news[..cut.index(news.len())]);
+            for (at, byte) in damage {
+                let at = at.index(news.len());
+                news[at] = byte;
+            }
+            parse_all(&news);
+        }
+
+        #[test]
+        fn a_built_route_reads_back_with_its_destination_gateway_and_interface(
+            dest in address(),
+            prefix in 0u8..=32,
+            oif in proptest::option::of(any::<u32>()),
+            gateway in proptest::option::of(address()),
+            del in any::<bool>(),
+        ) {
+            let msg = build_route(1, del, false, dest, prefix, oif, gateway);
+            let route = Route {
+                dst_len: prefix,
+                table: u32::from(RT_TABLE_MAIN),
+                gateway,
+                oif,
+                priority: 0,
+            };
+            prop_assert_eq!(parse_route(&msg), Some(route));
+            let dst = attributes(&msg, 16 + 12)
+                .into_iter()
+                .find(|(kind, _)| *kind == RTA_DST)
+                .and_then(|(_, payload)| ipv4(payload));
+            prop_assert_eq!(dst, Some(dest));
+        }
+
+        #[test]
+        fn a_built_address_reads_back(
+            index in any::<u32>(),
+            addr in address(),
+            prefix in 0u8..=32,
+        ) {
+            prop_assert_eq!(
+                parse_address(&build_addr_add(1, index, addr, prefix)),
+                Some((index, addr))
+            );
+        }
+
+        #[test]
+        fn only_news_about_another_interface_counts(
+            interfaces in vec((1u32..4, 0usize..4), 0..6),
+            skip in 1u32..4,
+        ) {
+            let addr = Ipv4Addr::new(192, 0, 2, 1);
+            let buf: Vec<u8> = interfaces
+                .iter()
+                .flat_map(|(index, what)| match what {
+                    0 => build_link_up(1, *index),
+                    1 => build_link_del(1, *index),
+                    2 => build_addr_add(1, *index, addr, 24),
+                    _ => build_route(1, false, false, addr, 32, Some(*index), None),
+                })
+                .collect();
+            prop_assert_eq!(
+                concerns_other(&buf, skip),
+                interfaces.iter().any(|(index, _)| *index != skip)
+            );
+        }
+    }
+}

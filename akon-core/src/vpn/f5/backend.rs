@@ -2657,4 +2657,113 @@ mod tests {
         assert!(!to_server(&v6, server));
         assert!(!to_server(&v4[..19], server));
     }
+
+    mod properties {
+        use super::super::*;
+        use crate::vpn::f5::ppp::{
+            build_ncp_frame, lcp_echo_request, NcpOption, NcpPacket, PPP_IP6CP, PPP_IPCP, PPP_LCP,
+        };
+        use proptest::collection::vec;
+        use proptest::prelude::*;
+
+        const FOLDER: &str = "/([a-z.]{1,8}/){0,3}";
+
+        proptest! {
+            #[test]
+            fn a_wrapped_packet_unwraps_unchanged_with_any_header_compression(
+                mut packet in vec(any::<u8>(), 1..200),
+                version in prop_oneof![Just(4u8), Just(6u8)],
+            ) {
+                packet[0] = version << 4 | packet[0] & 0x0f;
+                let frame = wrap_ip_in_ppp(&packet);
+                // Whole, without FF 03, and with the protocol in one byte.
+                for start in [0, 2, 3] {
+                    prop_assert_eq!(ppp_payload_if_ip(&frame[start..]), Some(&packet[..]));
+                }
+            }
+
+            #[test]
+            fn a_control_frame_is_never_delivered_as_a_packet(
+                proto in prop_oneof![Just(PPP_LCP), Just(PPP_IPCP), Just(PPP_IP6CP)],
+                code in any::<u8>(),
+                id in any::<u8>(),
+                data in vec(any::<u8>(), 0..50),
+            ) {
+                let options = vec![NcpOption::new(1, data)];
+                let frame = build_ncp_frame(&NcpPacket { proto, code, id, options });
+                prop_assert_eq!(ppp_payload_if_ip(&frame), None);
+                prop_assert_eq!(ppp_payload_if_ip(&frame[2..]), None);
+            }
+
+            #[test]
+            fn no_frame_panics_the_packet_helpers(frame in vec(any::<u8>(), 0..60)) {
+                if let Some(packet) = ppp_payload_if_ip(&frame) {
+                    prop_assert!(frame.ends_with(packet));
+                }
+                let _ = echo_reply(&frame, 1);
+                let _ = to_server(&frame, [203, 0, 113, 10]);
+            }
+
+            #[test]
+            fn a_server_poll_is_answered_with_its_id_and_our_magic_number(
+                id in any::<u8>(),
+                theirs in any::<u32>(),
+                magic in any::<u32>(),
+                data in vec(any::<u8>(), 0..50),
+            ) {
+                let mut expected = vec![0xf5, 0, 0, 12, 0xff, 0x03, 0xc0, 0x21, 10, id, 0, 8];
+                expected.extend(magic.to_be_bytes());
+                let poll = build_ncp_frame(&lcp_echo_request(id, theirs, &data));
+                prop_assert_eq!(echo_reply(&poll, magic), Some(expected));
+            }
+
+            #[test]
+            fn a_redirect_always_leads_to_an_absolute_path(
+                current in FOLDER,
+                location in prop_oneof![
+                    any::<String>(),
+                    "https?://[a-z.]{0,9}(:[0-9]{1,5})?(/[a-z?=/]{0,9})?",
+                ],
+            ) {
+                let target = resolve_target(&current, &location);
+                prop_assert!(target.starts_with('/'), "{target:?}");
+            }
+
+            #[test]
+            fn a_redirect_resolves_against_the_folder_of_the_current_page(
+                folder in FOLDER,
+                page in "[a-z.]{0,8}",
+                query in "(\\?[a-z=/]{0,9})?",
+                host in "[a-z]{1,9}(:[0-9]{1,5})?",
+                next in "[a-z.]{1,8}(/[a-z]{1,8})?(\\?[a-z=/]{0,9})?",
+            ) {
+                let current = format!("{folder}{page}{query}");
+                let expected = format!("{folder}{next}");
+                let url = format!("https://{host}{expected}");
+                for location in [&next, &expected, &url] {
+                    prop_assert_eq!(&resolve_target(&current, location), &expected);
+                }
+            }
+
+            #[test]
+            fn a_server_address_splits_into_its_host_and_port(
+                scheme in prop_oneof![Just(""), Just("https://"), Just("http://")],
+                host in "[a-z][a-z0-9.-]{0,20}|([0-9]{1,3}\\.){3}[0-9]{1,3}",
+                port in proptest::option::of(any::<u16>()),
+                path in "(/[a-z0-9:/]{0,10})?",
+            ) {
+                let written = port.map(|port| format!(":{port}")).unwrap_or_default();
+                prop_assert_eq!(
+                    split_host_port(&format!("{scheme}{host}{written}{path}"), 443),
+                    (host, port.unwrap_or(443))
+                );
+            }
+
+            #[test]
+            fn no_server_address_panics_the_splitter(server in any::<String>()) {
+                let _ = split_host_port(&server, 443);
+                let _ = literal_ipv4(&server);
+            }
+        }
+    }
 }

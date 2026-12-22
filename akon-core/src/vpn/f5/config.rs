@@ -612,3 +612,190 @@ mod tests {
         assert_eq!(opts.domains, vec!["corp".to_string()]);
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    /// Write `text` as XML character data. `forms` picks how to write each
+    /// character that has an escape, used in turn.
+    fn escape(text: &str, forms: &[u8]) -> String {
+        let mut forms = forms.iter().cycle();
+        text.chars()
+            .map(|c| {
+                let named = match c {
+                    '&' => "&amp;",
+                    '<' => "&lt;",
+                    '>' => "&gt;",
+                    '"' => "&quot;",
+                    '\'' => "&apos;",
+                    c => return c.to_string(),
+                };
+                match forms.next() {
+                    Some(1) => format!("&#{};", c as u32),
+                    Some(2) => format!("&#x{:X};", c as u32),
+                    _ => named.to_string(),
+                }
+            })
+            .collect()
+    }
+
+    fn forms() -> impl Strategy<Value = Vec<u8>> {
+        vec(0u8..3, 1..5)
+    }
+
+    /// Text with no white space at its ends, which the parser trims.
+    fn text() -> impl Strategy<Value = String> {
+        "[^\\s\\p{C}]([^\\p{C}]{0,20}[^\\s\\p{C}])?"
+    }
+
+    fn flag() -> impl Strategy<Value = (bool, &'static str)> {
+        prop::sample::select(vec![
+            (true, "1"),
+            (true, "yes"),
+            (true, "ON"),
+            (false, "0"),
+            (false, "no"),
+            (false, "Off"),
+        ])
+    }
+
+    /// A document made of whole tags, cut tags and any text.
+    fn document() -> impl Strategy<Value = String> {
+        let tags = vec![
+            "<favorites type=\"VPN\">",
+            "<favorites ",
+            "type='VPN'",
+            "</favorites>",
+            "<params>",
+            "</params>",
+            "<object>",
+            "</object>",
+            "<ur_Z>",
+            "</ur_Z>",
+            "<LAN0>",
+            "</LAN0>",
+            "<br/>",
+            "<!--",
+            "-->",
+            "<",
+            ">",
+            "/",
+            "&",
+            "&#",
+            ";",
+            "&#x110000;",
+            "&amp;",
+            "\"",
+            "é",
+        ];
+        let piece = prop_oneof![
+            3 => prop::sample::select(tags).prop_map(str::to_string),
+            1 => any::<String>(),
+        ];
+        vec(piece, 0..30).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest! {
+        #[test]
+        fn escaped_text_decodes_to_the_original(text in any::<String>(), forms in forms()) {
+            prop_assert_eq!(decode_entities(&escape(&text, &forms)), text);
+        }
+
+        #[test]
+        fn the_profile_parameters_come_back_whatever_surrounds_them(
+            params in text(),
+            caption in text(),
+            forms in forms(),
+            attributes in Just(vec!["type", "caption", "limited"]).prop_shuffle(),
+        ) {
+            let caption = escape(&caption, &forms);
+            let attributes: String = attributes
+                .iter()
+                .map(|name| match *name {
+                    "type" => " type=\"VPN\"".to_string(),
+                    name => format!(" {name}=\"{caption}\""),
+                })
+                .collect();
+            let xml = format!(
+                "<?xml version=\"1.0\"?>\n<favorites type=\"WEB\"><params>no</params></favorites>\n\
+                 <favorites{attributes}>\n<favorite id=\"/Common/demo\">\
+                 <caption>{caption}</caption><params>{}</params></favorite></favorites>",
+                escape(&params, &forms),
+            );
+            prop_assert_eq!(parse_profile(&xml), Ok(params));
+        }
+
+        #[test]
+        fn every_tunnel_option_comes_back_as_the_server_wrote_it(
+            session_id in text(),
+            ur_z in text(),
+            ipv6 in flag(),
+            hdlc in flag(),
+            default_gateway in flag(),
+            idle_timeout in any::<u32>(),
+            dns in vec("[0-9.]{7,15}", 0..12),
+            domains in vec("[a-z.-]{1,20}", 0..12),
+            routes in vec(vec("[0-9./]{7,20}", 1..4), 0..12),
+            space in "[ \t\r\n]{0,3}",
+            forms in forms(),
+        ) {
+            let one = |name: &str, value: &str| vec![(name.to_string(), value.to_string())];
+            let numbered = |name: &str, values: &[String]| -> Vec<(String, String)> {
+                let values = values.iter().enumerate();
+                values.map(|(n, value)| (format!("{name}{n}"), value.clone())).collect()
+            };
+            let lans: Vec<String> = routes.iter().map(|routes| routes.join(" ")).collect();
+            let tags = [
+                one("Session_ID", &session_id),
+                one("ur_Z", &ur_z),
+                one("IPV4_0", "1"),
+                one("IPV6_0", ipv6.1),
+                one("hdlc_framing", hdlc.1),
+                one("UseDefaultGateway0", default_gateway.1),
+                one("idle_session_timeout", &idle_timeout.to_string()),
+                one("DNS_SPLIT0", "*"),
+                one("LAN6_0", "2001:db8::/32"),
+                numbered("DNSSuffix", &domains),
+                numbered("DNS", &dns),
+                numbered("LAN", &lans),
+            ]
+            .concat();
+            let body: String = tags
+                .iter()
+                .map(|(name, value)| {
+                    format!("<{name}>{space}{}{space}</{name}>{space}", escape(value, &forms))
+                })
+                .collect();
+            let xml = format!("<favorite id=\"é\">{space}<object>{space}{body}</object></favorite>");
+
+            let expected = F5Options {
+                session_id: Some(session_id),
+                ur_z: Some(ur_z),
+                ipv4: true,
+                ipv6: ipv6.0,
+                hdlc_framing: hdlc.0,
+                idle_timeout: Some(idle_timeout),
+                dns,
+                domains,
+                routes: routes.concat(),
+                default_gateway: default_gateway.0,
+                ..F5Options::default()
+            };
+            prop_assert_eq!(parse_options(&xml), Ok(expected));
+        }
+
+        #[test]
+        fn no_document_panics_the_parsers_or_grows_when_scanned(document in document()) {
+            let _ = parse_profile(&document);
+            let _ = parse_options(&document);
+            let copied: usize = scan_elements(&document)
+                .iter()
+                .map(|el| el.name.len() + el.content.len())
+                .sum();
+            prop_assert!(copied <= document.len(), "{copied} of {}", document.len());
+        }
+    }
+}

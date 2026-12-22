@@ -518,3 +518,50 @@ mod tests {
         assert!(!is_default_route(&normalize_route("10.10.0.0/255.255.0.0")));
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+    use std::net::Ipv4Addr;
+
+    fn mask(prefix: u8) -> u32 {
+        u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
+    }
+
+    proptest! {
+        #[test]
+        fn a_route_covers_exactly_the_network_that_holds_its_address(
+            addr in any::<u32>(),
+            prefix in 0u8..=32,
+            dotted in any::<bool>(),
+        ) {
+            // The kernel refuses a route with bits set outside its prefix.
+            let network = Ipv4Addr::from(addr & mask(prefix));
+            let route = match dotted {
+                true => format!("{}/{}", Ipv4Addr::from(addr), Ipv4Addr::from(mask(prefix))),
+                false => format!("{}/{prefix}", Ipv4Addr::from(addr)),
+            };
+            let normalized = normalize_route(&route);
+            prop_assert_eq!(parse_cidr(&normalized), Some((network, prefix)));
+            prop_assert_eq!(is_default_route(&normalized), prefix == 0);
+        }
+
+        #[test]
+        fn only_a_mask_of_ones_then_zeros_has_a_prefix(bits in any::<u32>(), cut in 0u8..=32) {
+            for bits in [bits, mask(cut), mask(cut) ^ 1] {
+                let expected = (0..=32).find(|prefix| mask(*prefix) == bits);
+                prop_assert_eq!(netmask_to_prefix(&Ipv4Addr::from(bits).to_string()), expected);
+            }
+        }
+
+        #[test]
+        fn no_route_text_panics_the_parsers(text in "[0-9./ a-z]{0,24}|\\PC{0,20}") {
+            let normalized = normalize_route(&text);
+            is_default_route(&normalized);
+            if let Some((_, prefix)) = parse_cidr(&normalized) {
+                prop_assert!(prefix <= 32);
+            }
+        }
+    }
+}

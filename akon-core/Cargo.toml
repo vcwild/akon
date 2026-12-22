@@ -70,6 +70,8 @@ cargo-tarpaulin = "0.27"
 criterion = "0.5"
 hex = "0.4"
 lazy_static = "1.5"
+# 1.6 builds on Rust 1.65 and adds the fewest crates. 1.8 needs Rust 1.74.
+proptest = {version = "~1.6", default-features = false, features = ["std"]}
 serde_json = "1.0"
 tempfile = "3.0"
 tokio = { workspace = true, features = ["test-util"] }

@@ -619,3 +619,239 @@ mod tests {
         assert_eq!(parsed.header("x-vpn-client-ip"), Some("10.0.0.7"));
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use crate::vpn::transport::{TransportReader, TransportWriter};
+    use async_trait::async_trait;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use std::io;
+
+    /// A server that sends `stream` in reads of the given sizes, used in turn,
+    /// then repeats `forever`, or closes when that is empty.
+    struct Server {
+        stream: Vec<u8>,
+        sent: usize,
+        reads: Vec<usize>,
+        turn: usize,
+        forever: Vec<u8>,
+    }
+
+    impl Server {
+        fn new(stream: impl Into<Vec<u8>>, reads: &[usize]) -> Self {
+            Self {
+                stream: stream.into(),
+                sent: 0,
+                reads: reads.to_vec(),
+                turn: 0,
+                forever: Vec::new(),
+            }
+        }
+
+        fn respond(&mut self) -> Result<HttpResponse, F5Error> {
+            // The server never waits, so one poll reads the whole response.
+            match tokio_test::task::spawn(read_response(self)).poll() {
+                std::task::Poll::Ready(response) => response,
+                std::task::Poll::Pending => panic!("the client waits for nothing"),
+            }
+        }
+
+        /// What the client was given after the body, plus what it left unread.
+        fn after_body(&self, response: &HttpResponse) -> Vec<u8> {
+            [&response.leftover, &self.stream[self.sent..]].concat()
+        }
+    }
+
+    #[async_trait]
+    impl Transport for Server {
+        async fn send(&mut self, _data: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.sent == self.stream.len() {
+                self.stream = self.forever.clone();
+                self.sent = 0;
+            }
+            let size = self.reads[self.turn % self.reads.len()];
+            self.turn += 1;
+            assert!(self.turn < 10_000, "the client reads without a bound");
+            let n = size.min(buf.len()).min(self.stream.len() - self.sent);
+            buf[..n].copy_from_slice(&self.stream[self.sent..self.sent + n]);
+            self.sent += n;
+            Ok(n)
+        }
+
+        fn split(self: Box<Self>) -> (Box<dyn TransportReader>, Box<dyn TransportWriter>) {
+            unreachable!("the HTTP phase never splits the connection")
+        }
+    }
+
+    fn reads() -> impl Strategy<Value = Vec<usize>> {
+        vec(prop_oneof![1usize..40, Just(4096)], 1..6)
+    }
+
+    fn bytes() -> impl Strategy<Value = Vec<u8>> {
+        vec(prop_oneof![any::<u8>(), Just(b'\r'), Just(b'\n')], 0..200)
+    }
+
+    /// `body` in the chunked transfer coding, in chunks of the given sizes.
+    fn chunked(mut body: &[u8], sizes: &[usize]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for size in sizes.iter().cycle() {
+            let (chunk, rest) = body.split_at((*size).min(body.len()));
+            out.extend(format!("{:X};note=\"x\"\r\n", chunk.len()).bytes());
+            if chunk.is_empty() {
+                break;
+            }
+            out.extend(chunk);
+            out.extend(b"\r\n");
+            body = rest;
+        }
+        out.extend(b"Checksum: none\r\n\r\n");
+        out
+    }
+
+    proptest! {
+        #[test]
+        fn a_response_with_a_length_reads_the_same_however_it_is_split(
+            status in 200u16..204,
+            cookies in vec("[!-:<-~]{1,20}", 0..4),
+            body in bytes(),
+            next in bytes(),
+            reads in reads(),
+        ) {
+            let mut stream = format!("HTTP/1.1 {status} OK\r\n");
+            for cookie in &cookies {
+                stream.push_str(&format!("Set-Cookie: {cookie}\r\n"));
+            }
+            stream.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+            let mut server = Server::new([stream.as_bytes(), &body, &next].concat(), &reads);
+
+            let response = server.respond().unwrap();
+
+            prop_assert_eq!(response.status, status);
+            prop_assert_eq!(response.header_all("SET-COOKIE"), cookies);
+            prop_assert_eq!(server.after_body(&response), next);
+            prop_assert_eq!(response.body, body);
+        }
+
+        #[test]
+        fn a_chunked_response_reads_the_same_however_it_is_split(
+            body in bytes(),
+            sizes in vec(1usize..60, 1..5),
+            next in bytes(),
+            reads in reads(),
+        ) {
+            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let mut server = Server::new([head, &chunked(&body, &sizes)[..], &next].concat(), &reads);
+
+            let response = server.respond().unwrap();
+
+            prop_assert_eq!(server.after_body(&response), next);
+            prop_assert_eq!(response.body, body);
+        }
+
+        #[test]
+        fn no_byte_after_the_tunnel_upgrade_is_lost(
+            coding in prop_oneof![
+                Just(""),
+                Just("Content-Length: 0\r\n"),
+                Just("Transfer-Encoding: chunked\r\n"),
+            ],
+            ppp in bytes(),
+            reads in reads(),
+        ) {
+            let head = format!("HTTP/1.1 200 OK\r\nX-VPN-client-IP: 192.0.2.7\r\n{coding}\r\n");
+            let mut server = Server::new([head.as_bytes(), &ppp].concat(), &reads);
+
+            let response = server.respond().unwrap();
+
+            prop_assert_eq!(server.after_body(&response), ppp);
+            prop_assert!(response.body.is_empty());
+        }
+
+        #[test]
+        fn a_response_without_a_length_runs_to_the_end_of_the_connection(
+            body in bytes(),
+            reads in reads(),
+        ) {
+            let head = b"HTTP/1.0 200 OK\r\nServer: x\r\n\r\n";
+            let response = Server::new([head, &body[..]].concat(), &reads).respond().unwrap();
+            prop_assert_eq!(response.body, body);
+            prop_assert!(response.wants_close);
+        }
+
+        #[test]
+        fn a_response_cut_short_is_an_error(
+            body in vec(any::<u8>(), 1..200),
+            in_chunks in any::<bool>(),
+            cut in any::<prop::sample::Index>(),
+            reads in reads(),
+        ) {
+            let (header, body) = match in_chunks {
+                true => ("Transfer-Encoding: chunked".to_string(), chunked(&body, &[50])),
+                false => (format!("Content-Length: {}", body.len()), body),
+            };
+            let head = format!("HTTP/1.1 200 OK\r\n{header}\r\n\r\n");
+            let mut stream = [head.as_bytes(), &body].concat();
+            stream.truncate(cut.index(stream.len()));
+            prop_assert!(Server::new(stream, &reads).respond().is_err());
+        }
+
+        #[test]
+        fn no_bytes_panic_the_client(head in "\\PC{0,80}", rest in bytes(), reads in reads()) {
+            for start in [
+                "",
+                "HTTP/1.1 200 OK\r\n",
+                "HTTP/1.1 304 X\r\nTransfer-Encoding: chunked\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n",
+            ] {
+                let head = format!("{start}{head}\r\n\r\n");
+                let _ = Server::new([head.as_bytes(), &rest].concat(), &reads).respond();
+            }
+        }
+
+        #[test]
+        fn a_post_pads_the_body_length_to_a_multiple_of_64(body in "[ -~]{0,300}") {
+            let request = HttpRequest::post_form("/login", "vpn.example.com:443", body.clone());
+            let wire = String::from_utf8(request.to_bytes()).unwrap();
+            let (head, sent) = wire.split_once("\r\n\r\n").unwrap();
+            let header = |name: &str| {
+                head.lines().find_map(|line| line.strip_prefix(name)).unwrap()
+            };
+            prop_assert_eq!(sent, &body);
+            prop_assert_eq!(header("Content-Length: "), body.len().to_string());
+            prop_assert_eq!(header("Host: "), "vpn.example.com");
+            let pad = header("X-Pad: ").len();
+            prop_assert!(pad >= 1 && (pad + body.len()) % 64 == 0, "pad {pad}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_never_stops_sending_gets_an_error() {
+        let ok = "HTTP/1.1 200 OK\r\n";
+        let chunks = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        for (start, forever) in [
+            (String::new(), "x"),
+            (ok.to_string(), "A: b\r\n"),
+            (format!("{ok}\r\n"), "x"),
+            (format!("{ok}Content-Length: 99999999999\r\n\r\n"), "x"),
+            (chunks.to_string(), "1"),
+            (chunks.to_string(), "1000\r\n"),
+            (format!("{chunks}FFFFFFFFFFFFFFFF\r\n"), "x"),
+            (format!("{chunks}0\r\n"), "A: b\r\n"),
+        ] {
+            let mut server = Server::new(start.clone(), &[4096]);
+            server.forever = forever.repeat(4096).into_bytes();
+            assert!(server.respond().is_err(), "{start:?} then {forever:?}...");
+        }
+
+        // Chunks that are all well formed, in more than the limit.
+        let mut server = Server::new(chunks, &[4096]);
+        server.forever = [b"1000\r\n", &[b'x'; 0x1000][..], b"\r\n"].concat();
+        assert!(server.respond().is_err());
+    }
+}

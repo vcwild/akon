@@ -537,3 +537,214 @@ name = \"password\" type=\"password\"></form>";
         assert_eq!(tag_attr(tag, "id").as_deref(), Some("real"));
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    /// Decode percent-encoding as a server does.
+    fn percent_decode(text: &str) -> String {
+        let mut bytes = Vec::new();
+        let mut rest = text.bytes();
+        while let Some(byte) = rest.next() {
+            bytes.push(match byte {
+                b'%' => {
+                    let mut digit = || (rest.next().unwrap() as char).to_digit(16).unwrap() as u8;
+                    digit() << 4 | digit()
+                }
+                b'+' => b' ',
+                byte => byte,
+            });
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn form_fields(body: &str) -> Vec<(String, String)> {
+        body.split('&')
+            .map(|pair| pair.split_once('=').expect("name=value"))
+            .map(|(name, value)| (percent_decode(name), percent_decode(value)))
+            .collect()
+    }
+
+    /// How a page writes its attributes.
+    #[derive(Debug, Clone, Copy)]
+    enum Quotes {
+        Double,
+        Single,
+        /// Only where the value needs no quotes.
+        None,
+    }
+
+    fn attribute(name: &str, value: &str, quotes: Quotes) -> String {
+        let bare = |b: u8| b.is_ascii_alphanumeric() || b"/._?-".contains(&b);
+        let escaped = value.replace('&', "&amp;");
+        match quotes {
+            Quotes::None if !value.is_empty() && value.bytes().all(bare) => {
+                format!(" {name}={value}")
+            }
+            Quotes::Single => format!(" {name}='{}'", escaped.replace('\'', "&#39;")),
+            _ => format!(" {name} = \"{}\"", escaped.replace('"', "&quot;")),
+        }
+    }
+
+    fn field() -> impl Strategy<Value = FormField> {
+        let kind = prop::sample::select(vec!["text", "password", "hidden", "submit", "email"]);
+        ("[a-zA-Z_][a-zA-Z0-9_.-]{0,10}", kind, "\\PC{0,12}").prop_map(|(name, kind, value)| {
+            FormField {
+                name,
+                kind: kind.to_string(),
+                value,
+            }
+        })
+    }
+
+    fn page() -> impl Strategy<Value = String> {
+        let tags = vec![
+            "<form",
+            "<FORM id=",
+            "</form>",
+            "<input",
+            "name=",
+            " type=",
+            "value=\"",
+            "\"",
+            "'",
+            "/",
+            ">",
+            "<",
+            "=",
+            " ",
+            "é",
+            "İ",
+            "&",
+            "&#39;",
+        ];
+        let piece = prop_oneof![
+            3 => prop::sample::select(tags).prop_map(str::to_string),
+            1 => any::<String>(),
+        ];
+        vec(piece, 0..30).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest! {
+        #[test]
+        fn form_encoding_decodes_to_the_same_username_and_password(
+            username in any::<String>(),
+            password in any::<String>(),
+        ) {
+            let body = build_login_body(&username, &password);
+            prop_assert!(body.bytes().all(|b| b.is_ascii_graphic()));
+            let fields = [("username", username), ("password", password)];
+            prop_assert_eq!(
+                form_fields(&body),
+                fields.map(|(name, value)| (name.to_string(), value))
+            );
+        }
+
+        #[test]
+        fn a_login_form_reads_back_as_the_page_wrote_it(
+            action in "/[a-z./]{0,10}(\\?[a-z]=[a-z&]{0,5})?",
+            fields in vec(field(), 0..6),
+            quotes in prop::sample::select(vec![Quotes::Double, Quotes::Single, Quotes::None]),
+            upper in any::<bool>(),
+            slash in any::<bool>(),
+            type_first in any::<bool>(),
+        ) {
+            let case = |text: &str| match upper {
+                true => text.to_uppercase(),
+                false => text.to_string(),
+            };
+            let mut html = format!(
+                "<html><body><{}{}{}>",
+                case("form"),
+                attribute(&case("id"), "auth_form", quotes),
+                attribute(&case("action"), &action, quotes),
+            );
+            for field in &fields {
+                let kind = attribute(&case("type"), &case(&field.kind), quotes);
+                let name = attribute(&case("name"), &field.name, quotes);
+                let value = attribute(&case("value"), &field.value, quotes);
+                let (first, last) = match type_first {
+                    true => (kind, name),
+                    false => (name, kind),
+                };
+                let end = if slash { " />" } else { ">" };
+                html.push_str(&format!("<{}{first}{value}{last}{end}<br>", case("input")));
+            }
+            html.push_str(&format!("</{}><input name=\"other\">", case("form")));
+
+            let expected = F5AuthForm {
+                id: "auth_form".to_string(),
+                action,
+                fields,
+            };
+            prop_assert_eq!(F5AuthForm::parse(&html), Some(expected));
+        }
+
+        #[test]
+        fn a_submission_fills_the_login_fields_and_keeps_the_others(
+            fields in vec(field(), 1..6),
+            username in any::<String>(),
+            password in any::<String>(),
+        ) {
+            let form = F5AuthForm { fields: fields.clone(), ..F5AuthForm::default() };
+            let expected: Vec<(String, String)> = fields
+                .into_iter()
+                .map(|field| {
+                    let value = match field.kind.as_str() {
+                        "password" => password.clone(),
+                        "text" | "email" => username.clone(),
+                        _ => field.value,
+                    };
+                    (field.name, value)
+                })
+                .collect();
+            prop_assert_eq!(form_fields(&form.build_submission(&username, &password)), expected);
+        }
+
+        #[test]
+        fn no_page_panics_the_form_parser(page in page()) {
+            let _ = F5AuthForm::parse(&page);
+        }
+
+        #[test]
+        fn the_cookies_sent_back_are_the_last_ones_the_server_set(
+            sets in vec(("[a-c]|MRHSession|F5_ST", "[!-:<-~]{0,10}"), 0..12),
+        ) {
+            let mut jar = F5CookieJar::new();
+            for (name, value) in &sets {
+                jar.ingest_set_cookie(&format!(" {name}={value} ; path=/; secure"));
+            }
+            let mut names: Vec<&String> = sets.iter().map(|(name, _)| name).collect();
+            names.sort();
+            names.dedup();
+            let expected: Vec<String> = names
+                .into_iter()
+                .filter_map(|name| sets.iter().rev().find(|(set, _)| set == name))
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect();
+
+            let sent = jar.cookie_header_all().unwrap_or_default();
+            let sent: Vec<&str> = sent.split("; ").filter(|pair| !pair.is_empty()).collect();
+            prop_assert_eq!(sent, expected);
+            prop_assert_eq!(jar.cookie_header().is_some(), jar.is_authenticated());
+        }
+
+        #[test]
+        fn the_session_times_read_back(fields in any::<[i64; 5]>()) {
+            let [a, b, c, start, duration] = fields;
+            let value = format!("{a}z{b}z{c}z{start}z{duration}");
+            prop_assert_eq!(parse_f5_st(&value), Some((start, duration)));
+        }
+
+        #[test]
+        fn no_cookie_text_panics_the_cookie_parsers(text in any::<String>()) {
+            F5CookieJar::new().ingest_set_cookie(&text);
+            let _ = parse_f5_st(&text);
+            let _ = extract_cookie_pair(&text, COOKIE_MRHSESSION);
+        }
+    }
+}

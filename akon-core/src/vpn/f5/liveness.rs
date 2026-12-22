@@ -535,3 +535,190 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    const CHECK: u64 = SILENCE_CHECK.as_secs() * 1000;
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    /// Sends and their acknowledgements, in ms from the start.
+    #[derive(Debug)]
+    struct Traffic {
+        /// When each frame was sent, and when the acknowledgement covering it
+        /// arrived, if one did.
+        frames: Vec<(u64, Option<u64>)>,
+        /// The length of the kernel's clock tick. It counts whole ticks.
+        tick: u64,
+    }
+
+    impl Traffic {
+        /// Frames with the given gaps between them, each acknowledged after its
+        /// delay. An acknowledgement covers every earlier frame too.
+        fn acknowledged(sends: &[(u64, u64)], tick: u64) -> Self {
+            let mut sent = 0;
+            let mut frames = Vec::new();
+            for (gap, delay) in sends {
+                sent += gap;
+                frames.push((sent, Some(sent + delay)));
+            }
+            let mut earliest = None;
+            for (_, acked) in frames.iter_mut().rev() {
+                *acked = (*acked).min(earliest.or(*acked));
+                earliest = *acked;
+            }
+            Self { frames, tick }
+        }
+
+        /// What the kernel reports at `at`.
+        fn state(&self, at: u64) -> SendState {
+            let mut unacked = 0;
+            let mut last_ack = None;
+            for (_, acked) in self.frames.iter().filter(|(sent, _)| *sent <= at) {
+                match acked {
+                    Some(acked) if *acked <= at => last_ack = last_ack.max(Some(*acked)),
+                    _ => unacked += 1,
+                }
+            }
+            SendState {
+                unacked,
+                since_last_ack: last_ack.map_or(ms(3_600_000), |acked| {
+                    ms((at / self.tick - acked / self.tick) * self.tick)
+                }),
+            }
+        }
+
+        /// Run the watch over the traffic as [`Liveness`] does, with every timer
+        /// `late` ms late. Returns when it suspected the path.
+        fn first_suspicion(&self, late: u64) -> Option<u64> {
+            let start = Instant::now();
+            let due = |at: Instant| (at - start).as_millis() as u64 + late;
+            let mut ack = AckWatch::default();
+            let mut check: Option<u64> = None;
+            let mut sends = self.frames.iter().map(|(sent, _)| *sent).peekable();
+            loop {
+                let send = sends.next_if(|sent| check.map_or(true, |check| *sent <= check));
+                if let Some(sent) = send {
+                    if !ack.armed() {
+                        check = Some(due(ack.arm(start + ms(sent))));
+                    }
+                    continue;
+                }
+                let at = check?;
+                check = match ack.check(start + ms(at), self.state(at)) {
+                    AckCheck::Idle => None,
+                    AckCheck::Again(next) => Some(due(next)),
+                    AckCheck::Stalled(_) => return Some(at),
+                };
+            }
+        }
+    }
+
+    fn sends() -> impl Strategy<Value = Vec<(u64, u64)>> {
+        // Many acknowledgements are quick, as on a healthy path.
+        let delay = prop_oneof![0u64..20, 0u64..3_000];
+        vec((0u64..4_000, delay), 1..30)
+    }
+
+    fn tick() -> impl Strategy<Value = u64> {
+        prop_oneof![Just(1), Just(4), Just(10)]
+    }
+
+    proptest! {
+        // The bad moments are a few ms wide, so look at more cases.
+        #![proptest_config(ProptestConfig::with_cases(4096))]
+
+        #[test]
+        fn data_acknowledged_within_three_seconds_is_never_suspect(
+            sends in sends(),
+            tick in tick(),
+            late in 0u64..20,
+        ) {
+            prop_assert_eq!(Traffic::acknowledged(&sends, tick).first_suspicion(late), None);
+        }
+
+        #[test]
+        fn a_dead_path_is_suspect_three_to_four_seconds_after_the_first_lost_frame(
+            sends in sends(),
+            more in vec(1u64..2_000, 0..10),
+            tick in tick(),
+            late in 0u64..20,
+        ) {
+            // The path dies with the last acknowledgement. Later frames get none.
+            let mut traffic = Traffic::acknowledged(&sends, tick);
+            let last_ack = traffic.frames.iter().filter_map(|(_, acked)| *acked).max().unwrap();
+            let mut sent = last_ack + 1;
+            traffic.frames.push((sent, None));
+            for gap in more {
+                sent += gap;
+                traffic.frames.push((sent, None));
+            }
+
+            let waited = traffic
+                .first_suspicion(late)
+                .and_then(|at| at.checked_sub(last_ack + 1));
+
+            // Four checks at most, each late, from an acknowledgement that came up
+            // to two clock ticks before the first of them.
+            let ticks = KERNEL_TICK.as_millis() as u64 + tick;
+            let longest = 4 * (1_000 + late) + ticks;
+            prop_assert!(waited.is_some_and(|w| (3_000..=longest).contains(&w)), "{waited:?}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_server_that_keeps_polling_is_never_silent(
+            shortest in 0u64..120_000,
+            stretches in vec(0u64..=100, 2..20),
+            mut check in 0..CHECK,
+        ) {
+            // Gaps between polls run from the shortest to twice the shortest.
+            let start = Instant::now();
+            let mut watch = SilenceWatch::new(start, 0);
+            let mut at = 0;
+            for (polls, stretch) in stretches.iter().enumerate() {
+                at += shortest + shortest * stretch / 100;
+                while check < at {
+                    prop_assert_eq!(watch.check(start + ms(check), polls as u64).1, None);
+                    check += CHECK;
+                }
+                watch.polled(start + ms(at));
+                if let Some(limit) = watch.limit() {
+                    prop_assert!(limit >= Duration::from_secs(2 * 5 + 5), "{limit:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn silence_is_suspect_within_two_checks_of_the_limit(
+            interval in 5_000u64..120_000,
+            polls in 2u64..6,
+            mut check in 0..CHECK,
+        ) {
+            let start = Instant::now();
+            let mut watch = SilenceWatch::new(start, 0);
+            for poll in 1..=polls {
+                while check < poll * interval {
+                    watch.check(start + ms(check), poll - 1);
+                    check += CHECK;
+                }
+                watch.polled(start + ms(poll * interval));
+            }
+            let last = polls * interval;
+            let limit = 2 * interval + 5_000;
+
+            while watch.check(start + ms(check), polls).1.is_none() {
+                check += CHECK;
+                prop_assert!(check - last <= limit + 2 * CHECK, "still trusted");
+            }
+            prop_assert!(check - last >= limit, "suspect after {} ms", check - last);
+        }
+    }
+}
