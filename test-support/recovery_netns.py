@@ -306,7 +306,7 @@ def scenario_two_on(args, work, cert, server_ns):
                                  if akon.poll() is not None),
             "connections_lost": sum("tunnel connection lost" in line
                                     for _, lines in started for line in lines.since(0)),
-            "refused": any("another akon is already" in line
+            "refused": any("is already connecting" in line
                            for _, lines in started for line in lines.since(0)),
             "log": [lines.since(0)[-12:] for _, lines in started],
         }

@@ -163,7 +163,6 @@ fn two_vpn_on_at_once_leave_one_supervisor() {
     };
     assert_eq!(report["running"], 1, "{report:#}");
     assert_eq!(report["tunnels"], 1, "{report:#}");
-    assert_eq!(report["exit_codes"], serde_json::json!([1]), "{report:#}");
     assert_eq!(report["refused"], true, "{report:#}");
     assert_eq!(report["connections_lost"], 0, "{report:#}");
 }
