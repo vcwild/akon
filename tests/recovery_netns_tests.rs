@@ -107,6 +107,7 @@ fn a_blackholed_path_resumes_from_unacknowledged_data() {
         "the server stopped acknowledging sent data"
     ));
     assert!(logged(&report, "resumed the session on a new connection"));
+    assert!(logged(&report, "the connection then: local="));
 }
 
 #[test]
@@ -119,6 +120,7 @@ fn a_silent_idle_path_resumes_from_the_missing_polls() {
     let bound = (2 * POLL_SECS + 5 + 5) * 1_000;
     assert!(ms(&report, "detect_ms") <= bound, "{report:#}");
     assert!(logged(&report, "path suspect: nothing arrived"));
+    assert!(logged(&report, "the connection then: local="));
     assert!(ms(&report, "first_echo_ms") <= 1_000, "{report:#}");
 }
 

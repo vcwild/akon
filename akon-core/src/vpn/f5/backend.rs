@@ -1343,6 +1343,11 @@ impl Pump<'_> {
                             TunnelFault::Silent
                         }
                     };
+                    if let Some(tcp) = liveness.describe() {
+                        let local = link.as_ref().and_then(|l| l.local_ip);
+                        let local = local.map_or_else(|| "unknown".into(), |ip| ip.to_string());
+                        debug_log!("[f5-data] the connection then: local={local} {tcp}");
+                    }
                     self.report(fault);
                 }
 

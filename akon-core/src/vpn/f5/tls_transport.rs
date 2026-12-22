@@ -300,8 +300,8 @@ impl Transport for TlsTransport {
 /// stays open while the watch exists.
 struct TcpSendWatch(OwnedFd);
 
-impl SendWatch for TcpSendWatch {
-    fn read(&self) -> io::Result<SendState> {
+impl TcpSendWatch {
+    fn info(&self) -> io::Result<libc::tcp_info> {
         // SAFETY: `tcp_info` is plain data, so all zeroes is a valid value.
         let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
         let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
@@ -319,10 +319,72 @@ impl SendWatch for TcpSendWatch {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(info)
+    }
+}
+
+impl SendWatch for TcpSendWatch {
+    fn read(&self) -> io::Result<SendState> {
+        let info = self.info()?;
         Ok(SendState {
             unacked: info.tcpi_unacked,
             since_last_ack: Duration::from_millis(info.tcpi_last_ack_recv.into()),
         })
+    }
+
+    fn describe(&self) -> Option<String> {
+        let i = self.info().ok()?;
+        Some(format!(
+            "state={} ca_state={} unacked={} lost={} retrans={} total_retrans={} \
+             retransmits={} probes={} backoff={} rto={}ms rtt={}ms rttvar={}ms cwnd={} \
+             last_sent={}ms last_recv={}ms last_ack={}ms",
+            tcp_state_name(i.tcpi_state),
+            congestion_state_name(i.tcpi_ca_state),
+            i.tcpi_unacked,
+            i.tcpi_lost,
+            i.tcpi_retrans,
+            i.tcpi_total_retrans,
+            i.tcpi_retransmits,
+            i.tcpi_probes,
+            i.tcpi_backoff,
+            i.tcpi_rto / 1000,
+            i.tcpi_rtt / 1000,
+            i.tcpi_rttvar / 1000,
+            i.tcpi_snd_cwnd,
+            i.tcpi_last_data_sent,
+            i.tcpi_last_data_recv,
+            i.tcpi_last_ack_recv,
+        ))
+    }
+}
+
+/// The name of a `tcpi_state` value, as in `include/net/tcp_states.h`.
+fn tcp_state_name(state: u8) -> &'static str {
+    match state {
+        1 => "established",
+        2 => "syn-sent",
+        3 => "syn-recv",
+        4 => "fin-wait1",
+        5 => "fin-wait2",
+        6 => "time-wait",
+        7 => "close",
+        8 => "close-wait",
+        9 => "last-ack",
+        10 => "listen",
+        11 => "closing",
+        _ => "unknown",
+    }
+}
+
+/// The name of a `tcpi_ca_state` value, as in `include/uapi/linux/tcp.h`.
+fn congestion_state_name(state: u8) -> &'static str {
+    match state {
+        0 => "open",
+        1 => "disorder",
+        2 => "cwr",
+        3 => "recovery",
+        4 => "loss",
+        _ => "unknown",
     }
 }
 
@@ -425,5 +487,12 @@ mod tests {
         .await
         .expect("loopback acknowledges the data");
         assert!(state.since_last_ack < Duration::from_secs(1), "{state:?}");
+
+        let line = watch.describe().expect("TCP_INFO reads");
+        assert!(
+            line.starts_with("state=established ca_state=open unacked=0 "),
+            "{line}"
+        );
+        assert!(line.contains(" last_ack="), "{line}");
     }
 }

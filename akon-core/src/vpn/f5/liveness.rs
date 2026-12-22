@@ -221,6 +221,11 @@ impl Liveness {
         self.silence.polled(Instant::now());
     }
 
+    /// The kernel's view of the watched connection, for the log.
+    pub(crate) fn describe(&self) -> Option<String> {
+        self.watch.as_ref()?.describe()
+    }
+
     /// Time since data last arrived, suspended time included.
     pub(crate) fn idle(&self) -> Duration {
         boottime().saturating_sub(self.last_rx)

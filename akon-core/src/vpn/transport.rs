@@ -64,6 +64,11 @@ pub struct SendState {
 pub trait SendWatch: Send {
     /// Read the current state.
     fn read(&self) -> io::Result<SendState>;
+
+    /// The kernel's view of the connection on one line, for the log.
+    fn describe(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The receiving half of a split [`Transport`].
