@@ -200,9 +200,16 @@ mod imp {
         log_start: u64,
         status: std::process::ExitStatus,
     ) -> String {
-        let written = fs::read(log_path).unwrap_or_default();
-        let tail = written.get(log_start as usize..).unwrap_or_default();
-        let tail = String::from_utf8_lossy(tail);
+        use std::io::{Read, Seek, SeekFrom};
+
+        // A child that exits early writes a few lines. The limit is for a log
+        // path that is no plain file.
+        let mut tail = Vec::new();
+        let _ = fs::File::open(log_path).and_then(|mut log| {
+            log.seek(SeekFrom::Start(log_start))?;
+            log.take(64 * 1024).read_to_end(&mut tail)
+        });
+        let tail = String::from_utf8_lossy(&tail);
         match tail.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
             Some(line) => super::strip_log_time(line).to_string(),
             None => format!(

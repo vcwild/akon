@@ -268,7 +268,8 @@ async fn reach<T, E: std::fmt::Display, F: std::future::Future<Output = Result<T
 struct StopSignal {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
-    hangup: tokio::signal::unix::Signal,
+    /// `None` when akon started with SIGHUP ignored, as under `nohup`.
+    hangup: Option<tokio::signal::unix::Signal>,
 }
 
 #[cfg(target_os = "linux")]
@@ -285,7 +286,10 @@ impl StopSignal {
         Ok(Self {
             interrupt: listen(SignalKind::interrupt())?,
             terminate: listen(SignalKind::terminate())?,
-            hangup: listen(SignalKind::hangup())?,
+            hangup: match ignores_hangup() {
+                true => None,
+                false => Some(listen(SignalKind::hangup())?),
+            },
         })
     }
 
@@ -293,8 +297,37 @@ impl StopSignal {
         tokio::select! {
             _ = self.interrupt.recv() => info!("Ctrl-C received; stopping"),
             _ = self.terminate.recv() => info!("SIGTERM received; stopping"),
-            _ = self.hangup.recv() => info!("the terminal closed; stopping"),
+            () = hung_up(&mut self.hangup) => {
+                // Printing to a terminal that is gone would panic.
+                if let Err(e) = akon_core::logging::discard_stdio() {
+                    warn!("cannot leave the closed terminal: {e}");
+                }
+                info!("the terminal closed; stopping");
+            }
         }
+    }
+}
+
+/// Resolves when the terminal closes, if akon listens for that.
+#[cfg(target_os = "linux")]
+async fn hung_up(hangup: &mut Option<tokio::signal::unix::Signal>) {
+    match hangup {
+        Some(hangup) => {
+            hangup.recv().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Whether SIGHUP is ignored now.
+#[cfg(target_os = "linux")]
+fn ignores_hangup() -> bool {
+    // SAFETY: with no new action, sigaction only writes the current one to `now`,
+    // for which all zeros is a valid value.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now) == 0
+            && now.sa_sigaction == libc::SIG_IGN
     }
 }
 
@@ -640,11 +673,17 @@ impl Supervisor<'_> {
         });
         // A fault that came while the network was down, kept for its return.
         let mut waiting: Option<String> = None;
+        // An ended session reports nothing more, and its closed channel answers
+        // at once every time.
+        let mut ended = false;
 
         loop {
             let trigger = tokio::select! {
                 _ = self.stop.recv() => return Ok(()),
-                ev = self.events.recv() => SuperviseTrigger::Event(ev),
+                ev = self.events.recv(), if !ended => {
+                    ended = ev.is_none();
+                    SuperviseTrigger::Event(ev)
+                }
                 change = self.net.next() => SuperviseTrigger::Network(change),
                 _ = self.beat.tick() => {
                     self.record.beat();
@@ -719,6 +758,7 @@ impl Supervisor<'_> {
             if !self.recover(ladder, &cause).await? {
                 return Ok(());
             }
+            ended = false;
             // A login brings a new tun, so watch the network for that one.
             self.net.renew(self.backend);
         }
@@ -1272,7 +1312,7 @@ async fn stop_recorded_session(
     //    kills it and step 2 undoes the host changes instead.
     if let Some(supervisor) = session.supervisor {
         let pid = Pid::from_raw(supervisor as i32);
-        let alive = || crate::cli::supervision::is_akon(supervisor);
+        let alive = || crate::cli::supervision::is_running(supervisor);
         if alive() {
             info!(pid = pid.as_raw(), "asking the VPN supervisor to stop");
             let _ = kill(pid, Signal::SIGTERM);
@@ -1971,6 +2011,7 @@ mod supervisor_tests {
     use akon_core::vpn::testkit::f5_server_actor::{ActorFactory, F5ServerActor, F5ServerScript};
     use akon_core::vpn::testkit::fake_tun::{FakeTun, FakeTunHandle};
     use akon_core::vpn::transport::{Transport, TransportFactory};
+    use std::future::Future;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
@@ -2114,6 +2155,35 @@ mod supervisor_tests {
 
         assert!(reach(fail, Duration::ZERO).await.is_err());
         assert_eq!(tries.load(Ordering::SeqCst), 1, "`vpn on` fails at once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_ends_without_a_network_waits_for_it() {
+        let mut fixture = Fixture::connected().await;
+        let state_path = fixture.dir.path().join("state.json");
+        let (tun, network) = (fixture.tun.clone(), fixture.network.clone());
+        let mut ladder = Ladder::new(now());
+        let mut supervisor = fixture.supervisor(&state_path);
+        let story = async {
+            network.send(NetChange::Down).unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tun.close();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        };
+        let mut polls = 0;
+        let mut run = std::pin::pin!(supervisor.run(&mut ladder));
+        // The paused clock moves only while every task waits, so a supervisor
+        // that spins stops it. A minute of heartbeats takes a few polls.
+        let counted = std::future::poll_fn(|cx| {
+            polls += 1;
+            assert!(polls < 1_000, "the supervisor spins");
+            run.as_mut().poll(cx)
+        });
+
+        tokio::select! {
+            end = counted => panic!("the supervisor ended: {end:?}"),
+            () = story => {}
+        }
     }
 
     /// Take the session over, so that the server ends akon's connection.

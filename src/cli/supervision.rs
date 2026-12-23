@@ -194,18 +194,31 @@ pub fn record_in(state: &serde_json::Value) -> Option<SupervisorRecord> {
     serde_json::from_value(state.get("supervisor")?.clone()).ok()
 }
 
-/// Whether `pid` is a running akon process. A process that has exited but that
-/// its parent has not collected yet no longer counts.
+/// Whether process `pid` is a running akon. An installed copy can have another
+/// name, such as `akon-dev`, so a process with this one's name counts too. The
+/// kernel can give the PID of a dead akon to any program, also to this one.
 pub fn is_akon(pid: u64) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| runs_akon(&stat))
+    let own = running_name(u64::from(std::process::id()));
+    pid != u64::from(std::process::id())
+        && running_name(pid).is_some_and(|name| name == "akon" || Some(name) == own)
 }
 
-/// Read `/proc/<pid>/stat`: the PID, the command in brackets, the state.
-fn runs_akon(stat: &str) -> bool {
-    let Some((_, rest)) = stat.split_once(" (") else {
-        return false;
-    };
-    matches!(rest.rsplit_once(") "), Some(("akon", state)) if !state.starts_with(['Z', 'X']))
+/// Whether process `pid` exists and has not exited yet.
+pub fn is_running(pid: u64) -> bool {
+    running_name(pid).is_some()
+}
+
+fn running_name(pid: u64) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    name_in(&stat).map(str::to_string)
+}
+
+/// The name in a `/proc/<pid>/stat` line, or `None` for a process that has
+/// exited and waits for its parent.
+fn name_in(stat: &str) -> Option<&str> {
+    let (_, rest) = stat.split_once(" (")?;
+    let (name, state) = rest.rsplit_once(") ")?;
+    (!state.starts_with(['Z', 'X'])).then_some(name)
 }
 
 /// Why and when recovery gave up.
@@ -256,11 +269,10 @@ mod tests {
 
     #[test]
     fn only_a_running_akon_counts() {
-        assert!(runs_akon("4321 (akon) S 1 4321 4321 0 -1"));
-        assert!(!runs_akon("4321 (akon) Z 1 4321 4321 0 -1"));
-        assert!(!runs_akon("4321 (akon-helper) S 1 4321 4321 0 -1"));
-        assert!(!runs_akon("4321 (sh) S 1 4321 4321 0 -1"));
-        assert!(!runs_akon(""));
+        assert_eq!(name_in("4321 (akon) S 1 4321 4321 0 -1"), Some("akon"));
+        assert_eq!(name_in("4321 (akon) Z 1 4321 4321 0 -1"), None);
+        assert_eq!(name_in("4321 (a) (b) S 1 4321 4321 0 -1"), Some("a) (b"));
+        assert_eq!(name_in(""), None);
     }
 
     fn record(phase: Phase, heartbeat_ms: u64) -> SupervisorRecord {

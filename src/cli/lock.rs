@@ -10,7 +10,7 @@
 //! stays: removing a lock file would let two processes lock two files of the
 //! same name.
 
-use crate::cli::supervision::is_akon;
+use crate::cli::supervision::is_running;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::AsRawFd;
@@ -53,7 +53,7 @@ pub fn holder(state_path: &Path) -> Option<u64> {
     }
     let mut pid = String::new();
     file.read_to_string(&mut pid).ok()?;
-    pid.trim().parse().ok().filter(|pid| is_akon(*pid))
+    pid.trim().parse().ok().filter(|pid| is_running(*pid))
 }
 
 fn lock_path(state_path: &Path) -> PathBuf {
@@ -126,6 +126,19 @@ mod tests {
         );
 
         assert!(second.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_held_lock_names_its_holder_whatever_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(&dir);
+
+        let _lock = SupervisorLock::acquire(&path, Duration::ZERO)
+            .await
+            .unwrap();
+
+        // This test process is no `akon`, as a renamed copy is not.
+        assert_eq!(holder(&path), Some(u64::from(std::process::id())));
     }
 
     #[tokio::test]

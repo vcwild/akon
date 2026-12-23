@@ -114,6 +114,12 @@ pub fn finish_stdio() {
     }
 }
 
+/// Send everything that akon prints from now on to `/dev/null`.
+pub fn discard_stdio() -> io::Result<()> {
+    let null = File::options().write(true).open("/dev/null")?;
+    redirect_stdio(null.as_raw_fd())
+}
+
 /// A close-on-exec pipe, as (read end, write end).
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds: [RawFd; 2] = [-1; 2];
