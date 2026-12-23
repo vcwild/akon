@@ -28,6 +28,8 @@ akon 2.0.0 to 3.0.1, first of all on hosts with more than one user.
 
 - `akon vpn off` after a crash no longer deletes the tunnel interface. The kernel
   already deletes it when akon exits.
+- The build needs 173 packages instead of 345, because akon no longer lists crates that
+  it does not use. The other packages keep their versions.
 - `akon vpn off` reports an error when the running akon belongs to another user.
   Before, it waited 17 s and then reported success.
 - On a host with several users, `akon vpn status` shows only your own session, or one
