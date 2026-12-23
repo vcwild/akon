@@ -61,8 +61,9 @@ wording and exit codes in the breaking changes below.
   usually in about 30 ms. The tun device, the routes and DNS stay in place.
   akon logs in again only when the server refuses the resume. The gap between
   logins starts at 35 s and doubles up to 5 minutes. akon stops after 15 failed
-  attempts in a row, and a network return starts that count again. When the server ends a tunnel, akon resumes at once. A
-  server does so 30 s after a resume took over a tunnel that it still held.
+  attempts in a row, and a network return starts that count again. When the
+  server ends a tunnel, akon resumes at once. A server does so 30 s after a
+  resume took over a tunnel that it still held.
 - **Network watch.** akon follows the physical network through rtnetlink.
   While the network is down, recovery waits. When the network comes back, akon
   restores the route to the VPN server. Then it resumes at once after a fault,

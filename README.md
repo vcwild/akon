@@ -342,7 +342,7 @@ akon notices a dead tunnel connection and resumes the session, so most drops nee
 
 akon also follows the physical network through rtnetlink. While the network is down, recovery waits. When it comes back, akon puts back the route that keeps the tunnel traffic off the tunnel, then resumes at once if a fault waited for the network, the host slept, or the address the tunnel connection used is gone.
 
-Recovery timing is built in: akon resumes the session first, logs in again only when the server refuses the resume, and stops after 15 failed attempts in a row.
+Recovery timing is built in: akon resumes the session first, logs in again only when the server refuses the resume, and stops after 15 failed attempts in a row. A network return starts that count again.
 
 ## Why "akon"?
 
