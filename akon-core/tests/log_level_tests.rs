@@ -101,3 +101,24 @@ fn trace_lines_present_with_debug_flag() {
         "expected trace lines with AKON_F5_DEBUG=1:\n{stderr}"
     );
 }
+
+/// People paste debug logs into bug reports. With one of these values another
+/// person could use the session.
+#[test]
+fn debug_output_holds_no_session_secret() {
+    let stderr = probe_stderr(true);
+
+    for shown in ["MRHSession=<hidden>", "F5_ST=<hidden>", "sess=<hidden>"] {
+        assert!(stderr.contains(shown), "{shown:?} is missing:\n{stderr}");
+    }
+    // The values of the test server and the test login.
+    for secret in [
+        "preauth123",
+        "fakesession",
+        "1z1z1z",
+        "FAKE_SID",
+        "1234567890",
+    ] {
+        assert!(!stderr.contains(secret), "{secret:?} is in:\n{stderr}");
+    }
+}
