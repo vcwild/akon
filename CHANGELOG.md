@@ -5,14 +5,39 @@ All notable changes to akon are documented here. This project adheres to
 
 ## [3.0.1] — 2026-12-23
 
+This release removes session cookies from the debug log. Install it if you use
+`AKON_F5_DEBUG=1`.
+
 ### Security
 
-- **The debug log hides session cookies and session ids.** With
-  `AKON_F5_DEBUG=1`, akon wrote them in full to its output and to `vpn.log`.
-  With such a value another person can use the session until it ends. Versions
-  2.0.0 to 3.0.0 do this. Before you share a log from one of them, delete the
-  lines that contain `[f5-http]`. The log still shows the name of the VPN server
-  and its addresses.
+- **akon hides session cookies and session ids in the debug log.** Versions
+  2.0.0 to 3.0.0 write them in full when you set `AKON_F5_DEBUG=1`. Another
+  person can use such a value to enter your VPN session until the session ends.
+  The debug log now shows `<hidden>` in place of each value. It still shows the
+  name and the address of the VPN server.
+
+### Clean an old log
+
+Do these steps before you share a log from versions 2.0.0 to 3.0.0.
+
+1. Copy the log without the HTTP lines:
+
+   ```bash
+   grep -vF '[f5-http]' ~/.local/share/akon/vpn.log > akon-shared.log
+   ```
+
+2. Make sure that the copy contains no cookie:
+
+   ```bash
+   grep -cE '(MRHSession|F5_ST|sess)=' akon-shared.log
+   ```
+
+   The command prints `0`.
+
+### Changed
+
+- The README tells you where the log is, and how to make a debug log for a bug
+  report.
 
 ## [3.0.0] — 2026-12-23
 

@@ -442,15 +442,60 @@ flowchart TB
 
 ### Logging
 
-Automatically detects systemd and logs to journal:
+The background akon writes its log to `~/.local/share/akon/vpn.log`. Each line starts with the date and the time.
 
 ```bash
-# View logs
-journalctl -f -u akon
-
-# View with priority filter
-journalctl -f -u akon -p info
+tail -f ~/.local/share/akon/vpn.log
 ```
+
+When systemd starts akon, akon also writes to the systemd journal:
+
+```bash
+journalctl -f -t akon
+```
+
+#### Make a debug log for a bug report
+
+The debug log shows the HTTP requests, the PPP handshake, the routes and the DNS settings. It hides session cookies and session ids since version 3.0.1. Use version 3.0.1 or later for these steps.
+
+1. Stop the VPN:
+
+   ```bash
+   akon vpn off
+   ```
+
+2. Move the old log away, because it can contain cookies from an earlier version:
+
+   ```bash
+   mv ~/.local/share/akon/vpn.log ~/.local/share/akon/vpn-old.log
+   ```
+
+3. Start the VPN with the debug log:
+
+   ```bash
+   AKON_F5_DEBUG=1 akon vpn on
+   ```
+
+   The output contains `[OK] VPN connection established`.
+
+4. Repeat the action that fails.
+5. Make sure that the log contains no cookie value:
+
+   ```bash
+   grep -cE '(Session|F5_ST|sess)=[0-9a-z]{8}' ~/.local/share/akon/vpn.log
+   ```
+
+   The command prints `0`.
+
+6. Replace the name and the addresses of your VPN server, if they are private. The debug log shows them.
+7. Wait until 30 seconds have passed since step 3. The VPN server can refuse a one-time code that it already received.
+8. Start the VPN again without the debug log:
+
+   ```bash
+   akon vpn off && akon vpn on
+   ```
+
+   The output contains `[OK] VPN connection established`.
 
 ### Project Structure
 
