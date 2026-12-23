@@ -94,16 +94,26 @@ enum VpnCommands {
 
 #[tokio::main]
 async fn main() {
+    // The background supervisor writes to vpn.log. Put the time on every line.
+    if std::env::var_os("AKON_BACKGROUND_READY_FILE").is_some() {
+        if let Err(e) = akon_core::logging::timestamp_stdio() {
+            eprintln!("Failed to timestamp the log: {e}");
+        }
+    }
+
     // Initialize logging
     if let Err(e) = init_logging() {
         eprintln!("Failed to initialize logging: {}", e);
-        std::process::exit(2);
+        exit(2);
     }
 
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Some(Commands::Setup) => cli::setup::run_setup(),
+        Some(Commands::Setup) => match cli::vpn::stop_before_setup().await {
+            Ok(()) => cli::setup::run_setup(),
+            Err(e) => Err(e),
+        },
         Some(Commands::Vpn { action }) => match action {
             VpnCommands::On { force, foreground } => cli::vpn::run_vpn_on(force, foreground).await,
             VpnCommands::Off => cli::vpn::run_vpn_off().await,
@@ -122,20 +132,20 @@ async fn main() {
                     // Config exists but lazy mode disabled - show help
                     use clap::CommandFactory;
                     Cli::command().print_help().unwrap();
-                    std::process::exit(2);
+                    exit(2);
                 }
                 Err(_) => {
                     // No config - show help
                     use clap::CommandFactory;
                     Cli::command().print_help().unwrap();
-                    std::process::exit(2);
+                    exit(2);
                 }
             }
         }
     };
 
     match result {
-        Ok(()) => std::process::exit(0),
+        Ok(()) => exit(0),
         Err(e) => {
             let exit_code = match e {
                 // Configuration errors (exit code 2)
@@ -157,7 +167,13 @@ async fn main() {
             };
 
             eprintln!("{}", e);
-            std::process::exit(exit_code);
+            exit(exit_code);
         }
     }
+}
+
+/// Exit with `code` after the log has received every line written so far.
+fn exit(code: i32) -> ! {
+    akon_core::logging::finish_stdio();
+    std::process::exit(code)
 }

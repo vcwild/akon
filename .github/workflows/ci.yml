@@ -6,12 +6,15 @@
 #  - We run the PURE protocol layers + the OFFLINE native e2e/equivalence/
 #    dataplane suites (built with `--features test-actors`, driven by the
 #    in-memory test actors + a loopback TLS server — no root, no network egress).
-#  - The privileged/online suites SELF-SKIP here: the real-TUN, netns, podman,
-#    and production sign-off tests gate on env flags / capabilities / podman and
-#    return early when those are absent.
-#  - The real GNOME-Keyring tests self-skip when no secret-service daemon is
-#    present (the case on CI); keyring logic is covered deterministically by the
-#    dedicated `mock-keyring` job below.
+#  - The privileged/online suites SELF-SKIP in the `test` job: the real-TUN,
+#    netns, podman, and production sign-off tests gate on env flags /
+#    capabilities / podman and return early when those are absent.
+#  - The `recovery` job runs the netns recovery scenarios: the real binary against
+#    the F5 test server in a private network namespace.
+#  - The `models` job checks the TLA+ models and the Lean proofs in verification/.
+#  - The real GNOME-Keyring tests run only with AKON_RUN_KEYRING_TESTS=1, so no
+#    test run touches a session keyring; keyring logic is covered
+#    deterministically by the dedicated `mock-keyring` job below.
 name: CI
 
 on:
@@ -87,6 +90,81 @@ jobs:
 
       - name: Run mock-keyring integration test
         run: cargo test -p akon-core --test integration_keyring_tests --features mock-keyring -- --nocapture
+
+  # The real binary against the F5 test server, with the path broken and with
+  # overlapping commands, in a user and network namespace of its own.
+  recovery:
+    name: Recovery (network namespaces)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: make deps
+
+      - name: Install the network tools
+        run: sudo apt-get install -y iproute2 nftables util-linux
+
+      # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor.
+      - name: Allow user namespaces
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo modprobe -a tun veth nf_tables
+          sudo chmod 0666 /dev/net/tun
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - name: Build akon and the test server
+        run: cargo build --workspace --features test-actors --bins
+
+      - name: Run the recovery scenarios
+        env:
+          AKON_RUN_TUN_TESTS: "1"
+        run: |
+          cargo test --features test-actors --test recovery_netns_tests -- --nocapture
+
+      # These tests skip without a namespace, and a skip counts as a pass.
+      - name: Run the network watch tests in a namespace
+        env:
+          AKON_RUN_TUN_TESTS: "1"
+        shell: bash
+        run: |
+          cargo test -p akon-core --features test-actors --test netwatch_netns_tests --no-run
+          unshare -rn cargo test -p akon-core --features test-actors \
+            --test netwatch_netns_tests -- --nocapture 2>&1 | tee watch.log
+          ! grep -q '^skip:' watch.log
+
+  # The TLA+ models with TLC, and the ladder's proofs with Lean.
+  models:
+    name: Models (TLA+ and Lean)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Check the TLA+ models
+        run: python3 verification/check.py --verbose
+
+      - name: Install Lean
+        run: |
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain "$(cat verification/lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Check the Lean proofs
+        run: verification/lean/check.sh
 
   # Build verification (release; test-only code is gated out).
   build:

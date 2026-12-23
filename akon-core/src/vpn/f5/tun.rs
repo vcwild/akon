@@ -101,7 +101,10 @@ impl LinuxTun {
         // The fd must be non-blocking for AsyncFd readiness-based I/O.
         let owned: OwnedFd = std_file.into();
         set_nonblocking(owned.as_raw_fd())?;
-        let fd = AsyncFd::new(owned)?;
+        // SAFETY: `owned` is an open TUN fd and the `AsyncFd` takes ownership of
+        // it. `OwnedFd::as_raw_fd` returns that same fd until the `AsyncFd` drops
+        // the `OwnedFd`, which is the only place the fd is closed.
+        let fd = unsafe { AsyncFd::register(owned) }.map_err(|e| e.into_parts().1)?;
 
         Ok(Self {
             fd,
@@ -150,6 +153,17 @@ fn write_sysctl(key: &str, value: &str) -> io::Result<()> {
     std::fs::write(sysctl_proc_path(key), value)
 }
 
+/// Turn IPv6 off on the tun. akon rejects IP6CP, so the tunnel carries IPv4
+/// only. With IPv6 on, the kernel gives the tun a link-local address and sends
+/// router solicitations and MLD reports into a tunnel that cannot carry them.
+/// A kernel booted with `ipv6.disable=1` has no such setting, which is fine.
+fn disable_ipv6(dev: &str) -> io::Result<()> {
+    match std::fs::write(format!("/proc/sys/net/ipv6/conf/{dev}/disable_ipv6"), "1") {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 /// Parse a `dest/prefix` CIDR (or a bare IP, treated as /32) into
 /// `(Ipv4Addr, prefix)`. Returns `None` if unparseable.
 fn parse_cidr(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
@@ -161,21 +175,28 @@ fn parse_cidr(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
     (prefix <= 32).then_some((ip, prefix))
 }
 
+/// Whether one of `routes` holds the address `server`.
+fn routes_cover(routes: &[String], server: std::net::Ipv4Addr) -> bool {
+    routes
+        .iter()
+        .filter_map(|route| parse_cidr(route))
+        .any(|(dest, prefix)| {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            u32::from(dest) & mask == u32::from(server) & mask
+        })
+}
+
 /// Discover the host's current IPv4 default route as `(gateway, oif_index)` via
-/// netlink. Skips any default already pointing at a `tun*` interface (a stale
-/// akon route). Used by full-tunnel mode to pin the VPN server's own packets to
-/// the real gateway.
+/// netlink: the lowest-metric one that does not point at a `tun*` interface (a
+/// stale akon route). Used by full-tunnel mode to pin the VPN server's own
+/// packets to the real gateway.
 fn original_default_route() -> Option<(std::net::Ipv4Addr, u32)> {
     let mut nl = NetlinkSocket::open().ok()?;
-    let (gw, oif) = nl.default_route().ok()??;
-    // Skip a default that already points at a tun (stale akon route): resolve
-    // the oif's name and reject tun*.
-    if let Some(name) = if_indextoname(oif) {
-        if name.starts_with("tun") {
-            return None;
-        }
-    }
-    Some((gw, oif))
+    nl.default_routes()
+        .ok()?
+        .into_iter()
+        .find(|route| !if_indextoname(route.oif).is_some_and(|name| name.starts_with("tun")))
+        .map(|route| (route.gateway, route.oif))
 }
 
 /// Convert a dotted netmask to a CIDR prefix length (e.g. 255.255.0.0 -> 16).
@@ -194,21 +215,18 @@ fn netmask_to_prefix(mask: &str) -> Option<u8> {
     }
 }
 
-/// Normalize an F5 route string to a form `ip route` accepts. Converts
-/// `network/dotted-mask` to `network/prefix`; passes through CIDR and bare
-/// networks unchanged.
+/// Normalize an F5 route string to `network/prefix`. Converts a dotted mask to a
+/// prefix and clears the address bits outside it, because the kernel refuses a
+/// route that has any set. Passes a bare address and anything else unchanged.
 fn normalize_route(route: &str) -> String {
-    if let Some((net, mask)) = route.split_once('/') {
-        // Already a prefix (e.g. "10.0.0.0/8")?
-        if mask.parse::<u8>().is_ok() {
-            return route.to_string();
-        }
-        // Dotted mask -> prefix.
-        if let Some(prefix) = netmask_to_prefix(mask) {
-            return format!("{net}/{prefix}");
-        }
-    }
-    route.to_string()
+    let network = route.split_once('/').and_then(|(net, mask)| {
+        let prefix: u8 = mask.parse().ok().or_else(|| netmask_to_prefix(mask))?;
+        let host_bits = u32::MAX.checked_shr(prefix.into()).unwrap_or(0);
+        let addr = u32::from(net.parse::<std::net::Ipv4Addr>().ok()?);
+        let network = std::net::Ipv4Addr::from(addr & !host_bits);
+        (prefix <= 32).then(|| format!("{network}/{prefix}"))
+    });
+    network.unwrap_or_else(|| route.to_string())
 }
 
 /// Whether a (normalized) route is the IPv4 default route.
@@ -252,6 +270,7 @@ impl TunDevice for LinuxTun {
         // the file capability). See ADR 0001.
         let mut nl = NetlinkSocket::open()?;
         let ifindex = if_nametoindex(&dev)?;
+        self.plan.ifindex = Some(ifindex);
 
         // MTU.
         if let Some(mtu) = config.mtu {
@@ -275,6 +294,11 @@ impl TunDevice for LinuxTun {
             }
         }
 
+        // Before the link comes up, so the kernel never adds the address.
+        if let Err(e) = disable_ipv6(&dev) {
+            tracing::warn!("could not turn IPv6 off on {dev}: {e}");
+        }
+
         // Bring the link up.
         nl.link_up(ifindex)?;
 
@@ -295,14 +319,17 @@ impl TunDevice for LinuxTun {
             eprintln!("[tun-cfg] full_tunnel={full_tunnel}; split_routes={split_routes:?}");
         }
 
-        // --- Full-tunnel: route everything via the tun, but keep the encrypted
-        //     tunnel's own packets to the VPN server on the ORIGINAL default
-        //     gateway (otherwise they'd loop into the tun and the tunnel
-        //     collapses). Mirrors openconnect's vpnc-script. The 0/1 + 128/1
-        //     split-default trick overrides the default without deleting it.
-        if full_tunnel {
-            // 1) Pin the VPN server to the original gateway FIRST (before the
-            //    default is overridden) so the encrypted tunnel keeps flowing.
+        // --- Keep the way to the VPN server off the tun. ---
+        let server_in_tun = config
+            .server_ip
+            .as_deref()
+            .and_then(|server| server.parse().ok())
+            .is_some_and(|server| routes_cover(&split_routes, server));
+        if full_tunnel || server_in_tun {
+            // First of all, before a route sends the server's address into the
+            // tun: the encrypted tunnel's own packets stay on the ORIGINAL
+            // default gateway. Otherwise they loop into the tun and the tunnel
+            // collapses. Mirrors openconnect's vpnc-script.
             match original_default_route() {
                 Some((orig_gw, orig_oif)) => {
                     if debug {
@@ -315,9 +342,6 @@ impl TunDevice for LinuxTun {
                                     if debug {
                                         eprintln!("[tun-cfg] pinned VPN server {server}/32 via original gw {orig_gw}");
                                     }
-                                    // Persist for out-of-process teardown: this route
-                                    // is NOT device-bound and won't die with the tun.
-                                    self.plan.extra_routes.push(format!("{server}/32"));
                                 }
                                 Err(e) => eprintln!("[tun-cfg] WARN pin server route failed: {e}"),
                             }
@@ -328,7 +352,21 @@ impl TunDevice for LinuxTun {
                 }
                 None => eprintln!("[tun-cfg] WARN: no original default route; cannot pin server"),
             }
-            // 2) Override the default with two /1 routes via the tun.
+            // Persist the pin for out-of-process teardown, whether or not it is
+            // in place now: the route is not device-bound, so it outlives the
+            // tun, and the network watch puts it back after a network change.
+            if let Some(server) = config
+                .server_ip
+                .as_deref()
+                .filter(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
+            {
+                self.plan.extra_routes.push(format!("{server}/32"));
+            }
+        }
+
+        // --- Full tunnel: route everything via the tun. The 0/1 + 128/1
+        //     split-default trick overrides the default without deleting it.
+        if full_tunnel {
             for (dest, prefix) in [
                 (std::net::Ipv4Addr::new(0, 0, 0, 0), 1u8),
                 (std::net::Ipv4Addr::new(128, 0, 0, 0), 1u8),
@@ -462,7 +500,26 @@ impl Drop for LinuxTun {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_default_route, netmask_to_prefix, normalize_route};
+    use super::{is_default_route, netmask_to_prefix, normalize_route, routes_cover};
+
+    #[test]
+    fn a_split_route_can_hold_the_server() {
+        let routes =
+            |list: &[&str]| -> Vec<String> { list.iter().map(|r| r.to_string()).collect() };
+        let server = std::net::Ipv4Addr::new(203, 0, 113, 10);
+
+        assert!(routes_cover(
+            &routes(&["10.0.0.0/8", "203.0.112.0/20"]),
+            server
+        ));
+        assert!(routes_cover(&routes(&["203.0.113.10"]), server));
+        assert!(routes_cover(&routes(&["0.0.0.0/0"]), server));
+        assert!(!routes_cover(
+            &routes(&["10.0.0.0/8", "203.0.114.0/24"]),
+            server
+        ));
+        assert!(!routes_cover(&[], server));
+    }
 
     #[test]
     fn netmask_conversions() {
@@ -479,6 +536,14 @@ mod tests {
         assert_eq!(normalize_route("10.0.0.0/8"), "10.0.0.0/8");
         assert_eq!(normalize_route("0.0.0.0/0.0.0.0"), "0.0.0.0/0");
         assert_eq!(normalize_route("10.10.0.0/255.255.0.0"), "10.10.0.0/16");
+        assert_eq!(normalize_route("2001:db8::/32"), "2001:db8::/32");
+    }
+
+    #[test]
+    fn normalize_clears_the_bits_outside_the_prefix() {
+        assert_eq!(normalize_route("10.1.2.3/255.255.0.0"), "10.1.0.0/16");
+        assert_eq!(normalize_route("10.1.2.3/8"), "10.0.0.0/8");
+        assert!(is_default_route(&normalize_route("0.0.0.1/0")));
     }
 
     #[test]
@@ -489,5 +554,52 @@ mod tests {
         assert!(is_default_route("default"));
         assert!(!is_default_route("10.0.0.0/8"));
         assert!(!is_default_route(&normalize_route("10.10.0.0/255.255.0.0")));
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::prelude::*;
+    use std::net::Ipv4Addr;
+
+    fn mask(prefix: u8) -> u32 {
+        u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
+    }
+
+    proptest! {
+        #[test]
+        fn a_route_covers_exactly_the_network_that_holds_its_address(
+            addr in any::<u32>(),
+            prefix in 0u8..=32,
+            dotted in any::<bool>(),
+        ) {
+            // The kernel refuses a route with bits set outside its prefix.
+            let network = Ipv4Addr::from(addr & mask(prefix));
+            let route = match dotted {
+                true => format!("{}/{}", Ipv4Addr::from(addr), Ipv4Addr::from(mask(prefix))),
+                false => format!("{}/{prefix}", Ipv4Addr::from(addr)),
+            };
+            let normalized = normalize_route(&route);
+            prop_assert_eq!(parse_cidr(&normalized), Some((network, prefix)));
+            prop_assert_eq!(is_default_route(&normalized), prefix == 0);
+        }
+
+        #[test]
+        fn only_a_mask_of_ones_then_zeros_has_a_prefix(bits in any::<u32>(), cut in 0u8..=32) {
+            for bits in [bits, mask(cut), mask(cut) ^ 1] {
+                let expected = (0..=32).find(|prefix| mask(*prefix) == bits);
+                prop_assert_eq!(netmask_to_prefix(&Ipv4Addr::from(bits).to_string()), expected);
+            }
+        }
+
+        #[test]
+        fn no_route_text_panics_the_parsers(text in "[0-9./ a-z]{0,24}|\\PC{0,20}") {
+            let normalized = normalize_route(&text);
+            is_default_route(&normalized);
+            if let Some((_, prefix)) = parse_cidr(&normalized) {
+                prop_assert!(prefix <= 32);
+            }
+        }
     }
 }

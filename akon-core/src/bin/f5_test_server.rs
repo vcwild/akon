@@ -16,10 +16,14 @@
 //! - `AKON_F5_SAN`      — certificate SAN, an IP or DNS name (default `127.0.0.1`)
 //! - `AKON_F5_CERT_OUT` — path to write the server cert PEM (default `/certs/server.pem`)
 //! - `AKON_F5_ASSIGNED_IP` — IPv4 the server assigns the client (default `10.20.30.40`)
+//! - `AKON_F5_POLL_SECS` — send an LCP Echo-Request this often on an open tunnel
+//!
+//! Every connection serves the same session, so a second `/myvpn` is a resume.
 
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use akon_core::vpn::f5::tls_transport::crypto_provider;
 use akon_core::vpn::testkit::f5_server_actor::{F5ServerActor, F5ServerScript};
 use akon_core::vpn::transport::Transport;
 use async_trait::async_trait;
@@ -45,6 +49,15 @@ impl Transport for ServerTlsTransport {
     }
     async fn close(&mut self) -> std::io::Result<()> {
         self.stream.shutdown().await
+    }
+
+    fn split(
+        self: Box<Self>,
+    ) -> (
+        Box<dyn akon_core::vpn::transport::TransportReader>,
+        Box<dyn akon_core::vpn::transport::TransportWriter>,
+    ) {
+        akon_core::vpn::transport::split_io(self.stream)
     }
 }
 
@@ -88,7 +101,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cert_der = CertificateDer::from(cert.der().to_vec());
     let key_der = PrivateKeyDer::try_from(key_pair.serialize_der())?;
-    let server_config = ServerConfig::builder()
+    let server_config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)?;
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
@@ -97,10 +111,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ip: std::net::Ipv4Addr = assigned_ip.parse()?;
         ip.octets()
     };
-    let script = F5ServerScript {
+    let poll_every = std::env::var("AKON_F5_POLL_SECS")
+        .ok()
+        .map(|secs| secs.parse().map(std::time::Duration::from_secs))
+        .transpose()?;
+    // One session for every connection, so a later `/myvpn` is a resume.
+    let actor = Arc::new(F5ServerActor::new(F5ServerScript {
         assigned_ip: assigned,
+        poll_every,
         ..F5ServerScript::default()
-    };
+    }));
 
     let listener = TcpListener::bind(&listen).await?;
     eprintln!("f5_test_server: listening on {listen} (SAN={san})");
@@ -108,13 +128,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let (tcp, peer) = listener.accept().await?;
         let acceptor = acceptor.clone();
-        let script = script.clone();
+        let actor = Arc::clone(&actor);
         tokio::spawn(async move {
             match acceptor.accept(tcp).await {
                 Ok(tls) => {
                     eprintln!("f5_test_server: TLS session from {peer}");
                     let mut transport = ServerTlsTransport { stream: tls };
-                    F5ServerActor::new(script).run(&mut transport).await;
+                    actor.run(&mut transport).await;
                 }
                 Err(e) => eprintln!("f5_test_server: TLS handshake failed: {e}"),
             }

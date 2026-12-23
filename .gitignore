@@ -7,7 +7,6 @@ traces/
 
 # Rust project
 target/
-Cargo.lock
 
 # IDE
 .vscode/

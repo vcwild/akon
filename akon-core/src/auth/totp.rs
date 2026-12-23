@@ -132,3 +132,23 @@ mod tests {
         assert!(token.expose().chars().all(|c| c.is_ascii_digit()));
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn the_code_matches_an_independent_totp_library(
+            key in vec(any::<u8>(), 0..100),
+            time in any::<u64>(),
+        ) {
+            let secret = OtpSecret::new(data_encoding::BASE32.encode(&key));
+            let code = generate_otp(&secret, Some(time)).unwrap();
+            let expected = totp_lite::totp_custom::<totp_lite::Sha1>(30, 6, &key, time);
+            prop_assert_eq!(code.expose(), expected);
+        }
+    }
+}

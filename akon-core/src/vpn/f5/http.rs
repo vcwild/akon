@@ -17,7 +17,7 @@ pub struct HttpResponse {
     pub status: u16,
     /// Header (name, value) pairs, in order; names lowercased.
     pub headers: Vec<(String, String)>,
-    /// Response body bytes (exactly Content-Length when present).
+    /// Response body bytes, with any chunked coding removed.
     pub body: Vec<u8>,
     /// Bytes read from the transport that lie **beyond** this response's body.
     ///
@@ -163,10 +163,9 @@ pub const USER_AGENT: &str = "AnyConnect-compatible OpenConnect VPN Agent v9.12"
 
 /// Send an HTTP request over the transport and read the full response.
 ///
-/// Supports `Content-Length`-delimited bodies (sufficient for the F5 exchange).
-/// The response parsing stops once the declared body is read, leaving any
-/// trailing bytes (e.g. the start of the PPP stream after `/myvpn`) buffered in
-/// the returned [`HttpResponse::body`] only up to Content-Length.
+/// The body ends at its `Content-Length`, at its last chunk, or when the server
+/// closes the connection. Bytes after it (e.g. the start of the PPP stream after
+/// `/myvpn`) are in [`HttpResponse::leftover`].
 pub async fn send_request<T: Transport + ?Sized>(
     transport: &mut T,
     request: &HttpRequest<'_>,
@@ -231,42 +230,74 @@ pub fn debug_ts() -> String {
 
 /// Print a timestamped debug line to stderr (only meaningful when
 /// [`debug_enabled`] is true; callers gate on it). Mirrors `eprintln!` args but
-/// prepends `[HH:MM:SS.mmm] `.
+/// prepends `[HH:MM:SS.mmm] `, unless the log stamps every line already.
 macro_rules! debug_log {
     ($($arg:tt)*) => {
-        eprintln!("[{}] {}", $crate::vpn::f5::http::debug_ts(), format_args!($($arg)*))
+        if $crate::logging::line_timestamps() {
+            eprintln!("{}", format_args!($($arg)*))
+        } else {
+            eprintln!("[{}] {}", $crate::vpn::f5::http::debug_ts(), format_args!($($arg)*))
+        }
     };
 }
 pub(crate) use debug_log;
+
+/// The largest response head to accept.
+const MAX_HEAD: usize = 64 * 1024;
+
+/// The largest response body to accept. Login pages and tunnel options are far
+/// smaller.
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+/// Read once from `transport` onto the end of `buf`. A closed connection is an
+/// error, and so is a `buf` that already holds more than `limit` bytes.
+async fn read_more<T: Transport + ?Sized>(
+    transport: &mut T,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), F5Error> {
+    if buf.len() > limit {
+        return Err(too_large(limit));
+    }
+    let mut chunk = [0u8; 4096];
+    let n = transport
+        .recv(&mut chunk)
+        .await
+        .map_err(|e| F5Error::MalformedHttp(format!("recv failed: {e}")))?;
+    if n == 0 {
+        return Err(F5Error::MalformedHttp(
+            "connection closed before the response was complete".to_string(),
+        ));
+    }
+    buf.extend_from_slice(&chunk[..n]);
+    Ok(())
+}
+
+fn too_large(limit: usize) -> F5Error {
+    F5Error::MalformedHttp(format!("the response is larger than {limit} bytes"))
+}
 
 /// Read and parse an HTTP/1.1 response from the transport.
 pub async fn read_response<T: Transport + ?Sized>(
     transport: &mut T,
 ) -> Result<HttpResponse, F5Error> {
     let mut acc: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 4096];
 
     // Read until we have the full header block (terminated by CRLFCRLF).
+    let mut searched = 0;
     let header_end = loop {
-        if let Some(pos) = find_subslice(&acc, b"\r\n\r\n") {
-            break pos;
+        if let Some(pos) = find_subslice(&acc[searched..], b"\r\n\r\n") {
+            break searched + pos;
         }
-        let n = transport
-            .recv(&mut chunk)
-            .await
-            .map_err(|e| F5Error::MalformedHttp(format!("recv failed: {}", e)))?;
-        if n == 0 {
-            return Err(F5Error::MalformedHttp(
-                "connection closed before headers complete".to_string(),
-            ));
-        }
-        acc.extend_from_slice(&chunk[..n]);
+        // The end may be split between two reads.
+        searched = acc.len().saturating_sub(3);
+        read_more(transport, &mut acc, MAX_HEAD).await?;
     };
 
     let header_block = String::from_utf8_lossy(&acc[..header_end]).to_string();
     let (version, status, headers) = parse_head(&header_block)?;
 
-    // Determine body length.
+    // Determine body length. The chunked coding carries its own, which wins.
     let content_length = headers
         .iter()
         .find(|(k, _)| k == "content-length")
@@ -287,47 +318,63 @@ pub async fn read_response<T: Transport + ?Sized>(
         .iter()
         .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
 
-    let body_start = header_end + 4;
-    let mut body: Vec<u8> = acc[body_start..].to_vec();
+    // The upgrade response of `/myvpn` has no body: PPP follows its head.
+    let is_upgrade = headers
+        .iter()
+        .any(|(k, _)| matches!(k.as_str(), "x-vpn-client-ip" | "x-vpn-client-ipv6"));
 
-    if let Some(len) = content_length {
-        while body.len() < len {
-            let n = transport
-                .recv(&mut chunk)
-                .await
-                .map_err(|e| F5Error::MalformedHttp(format!("recv body failed: {}", e)))?;
-            if n == 0 {
-                break;
+    let body_start = header_end + 4;
+    let mut body = acc.split_off(body_start);
+
+    // Bytes past the body belong to the next protocol phase. Never discard
+    // them: on a real TLS stream they carry the first PPP frame.
+    let mut leftover = Vec::new();
+    // Only the status and the head of a refusal matter, so its body may be cut.
+    let refusal = !(200..300).contains(&status);
+    match content_length {
+        Some(len) if !is_chunked => {
+            if len > MAX_BODY {
+                return Err(too_large(MAX_BODY));
             }
-            body.extend_from_slice(&chunk[..n]);
+            while body.len() < len {
+                match read_more(transport, &mut body, MAX_BODY).await {
+                    Err(_) if refusal => {
+                        wants_close = true;
+                        break;
+                    }
+                    more => more?,
+                }
+            }
+            leftover = body.split_off(len.min(body.len()));
         }
-    } else if !is_chunked && body_carrying_status(status) {
+        _ if is_upgrade || !body_carrying_status(status) => leftover = std::mem::take(&mut body),
+        _ if is_chunked => match read_chunks(transport, body).await {
+            Err(_) if refusal => {
+                wants_close = true;
+                body = Vec::new();
+            }
+            chunks => (body, leftover) = chunks?,
+        },
         // No Content-Length and not chunked: the body runs until the server
         // closes the connection (common for HTTP/1.0-style F5 login pages). Read
         // to EOF and treat the close as the end of the body, not an error.
-        loop {
-            match transport.recv(&mut chunk).await {
-                Ok(0) => {
-                    wants_close = true;
-                    break;
+        _ => {
+            let mut chunk = [0u8; 4096];
+            loop {
+                if body.len() > MAX_BODY {
+                    return Err(too_large(MAX_BODY));
                 }
-                Ok(n) => body.extend_from_slice(&chunk[..n]),
-                // An unexpected TLS EOF here just means the body ended at close.
-                Err(_) => {
-                    wants_close = true;
-                    break;
+                match transport.recv(&mut chunk).await {
+                    Ok(n) if n > 0 => body.extend_from_slice(&chunk[..n]),
+                    // The close, or an unexpected TLS EOF: the body ended.
+                    _ => {
+                        wants_close = true;
+                        break;
+                    }
                 }
             }
         }
     }
-
-    // Split the accumulated post-header bytes into the body (Content-Length) and
-    // any leftover bytes belonging to the next protocol phase. Never discard the
-    // leftover — on a real TLS stream it carries the first PPP frame.
-    let leftover = match content_length {
-        Some(len) if body.len() > len => body.split_off(len),
-        _ => Vec::new(),
-    };
 
     Ok(HttpResponse {
         status,
@@ -338,9 +385,66 @@ pub async fn read_response<T: Transport + ?Sized>(
     })
 }
 
-/// Whether a status code is allowed to carry a message body (used to decide
-/// whether to read-to-EOF when no Content-Length is present). 1xx/204/304 never
-/// carry a body.
+/// Read a body in the chunked transfer coding (RFC 9112 section 7.1). `pending`
+/// holds what already arrived after the head. Returns the decoded body and the
+/// bytes after it.
+async fn read_chunks<T: Transport + ?Sized>(
+    transport: &mut T,
+    mut pending: Vec<u8>,
+) -> Result<(Vec<u8>, Vec<u8>), F5Error> {
+    let bad = |what: &str| F5Error::MalformedHttp(format!("bad chunked body: {what}"));
+    let mut body = Vec::new();
+    loop {
+        // The chunk size in hex, then an optional extension after `;`.
+        let line_end = read_line(transport, &mut pending, 0).await?;
+        let line = String::from_utf8_lossy(&pending[..line_end]);
+        let size = line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size, 16).map_err(|_| bad("chunk size"))?;
+        let start = line_end + 2;
+        if size == 0 {
+            // Trailer fields, up to an empty line.
+            let mut at = start;
+            loop {
+                let line_end = read_line(transport, &mut pending, at).await?;
+                let empty = line_end == at;
+                at = line_end + 2;
+                if empty {
+                    return Ok((body, pending.split_off(at)));
+                }
+            }
+        }
+        if size > MAX_BODY - body.len() {
+            return Err(too_large(MAX_BODY));
+        }
+        let end = start + size;
+        while pending.len() < end + 2 {
+            read_more(transport, &mut pending, end + 2).await?;
+        }
+        if &pending[end..end + 2] != b"\r\n" {
+            return Err(bad("no line break after a chunk"));
+        }
+        body.extend_from_slice(&pending[start..end]);
+        pending.drain(..end + 2);
+    }
+}
+
+/// Read until `buf` holds a whole line from `start` on. Returns the position of
+/// its line break.
+async fn read_line<T: Transport + ?Sized>(
+    transport: &mut T,
+    buf: &mut Vec<u8>,
+    start: usize,
+) -> Result<usize, F5Error> {
+    loop {
+        if let Some(at) = find_subslice(&buf[start..], b"\r\n") {
+            return Ok(start + at);
+        }
+        read_more(transport, buf, MAX_HEAD).await?;
+    }
+}
+
+/// Whether a status code is allowed to carry a message body. 1xx/204/304 never
+/// carry one.
 fn body_carrying_status(status: u16) -> bool {
     !(matches!(status, 204 | 304) || (100..200).contains(&status))
 }
@@ -448,6 +552,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_chunked_body_is_joined_when_it_arrives_after_the_head() {
+        let (mut client, mut server) = MemoryTransport::pair();
+        server
+            .send(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await
+            .unwrap();
+        let reading = tokio::spawn(async move { read_response(&mut client).await });
+        tokio::task::yield_now().await;
+        server
+            .send(b"6\r\n<LAN0>\r\n7;x=y\r\n</LAN0>\r\n0\r\n\r\nHTTP/1.1")
+            .await
+            .unwrap();
+
+        let response = reading.await.unwrap().unwrap();
+
+        assert_eq!(response.body, b"<LAN0></LAN0>");
+        assert_eq!(response.leftover, b"HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_counts_although_its_body_is_cut() {
+        for framing in ["Content-Length: 500", "Transfer-Encoding: chunked"] {
+            let (mut client, mut server) = MemoryTransport::pair();
+            let answer = format!("HTTP/1.1 503 Busy\r\n{framing}\r\n\r\nshort");
+            server.send(answer.as_bytes()).await.unwrap();
+            drop(server);
+
+            let response = read_response(&mut client).await.unwrap();
+
+            assert_eq!(response.status, 503, "{framing}");
+            assert!(response.wants_close, "{framing}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_without_a_length_leaves_the_ppp_bytes_over() {
+        let (mut client, mut server) = MemoryTransport::pair();
+        server
+            .send(b"HTTP/1.1 200 OK\r\nX-VPN-client-IP: 10.0.0.7\r\n\r\n\xf5\x00")
+            .await
+            .unwrap();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_response(&mut client),
+        );
+        let response = read.await.expect("no wait for a body").unwrap();
+        assert_eq!(response.body, b"");
+        assert_eq!(response.leftover, b"\xf5\x00");
+    }
+
+    #[tokio::test]
+    async fn a_response_past_the_size_limits_is_an_error() {
+        let head = "HTTP/1.1 200 OK\r\n";
+        for response in [
+            format!("{head}{}", "A: b\r\n".repeat(MAX_HEAD / 4)),
+            format!("{head}\r\n{}", "x".repeat(MAX_BODY + 5000)),
+            format!("{head}Content-Length: {}\r\n\r\n", MAX_BODY + 1),
+        ] {
+            let (mut client, mut server) = MemoryTransport::pair();
+            server.send(response.as_bytes()).await.unwrap();
+            // The server keeps the connection open and could send more.
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                read_response(&mut client),
+            );
+            assert!(read.await.expect("the client gives up").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_shorter_than_its_content_length_is_an_error() {
+        let (mut client, mut server) = MemoryTransport::pair();
+        server
+            .send(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n<LAN0>")
+            .await
+            .unwrap();
+        server.close().await.unwrap();
+        assert!(read_response(&mut client).await.is_err());
+    }
+
+    #[tokio::test]
     async fn reads_response_split_across_reads() {
         let (mut client, mut server) = MemoryTransport::pair();
         server
@@ -461,5 +646,241 @@ mod tests {
         let parsed = read_response(&mut client).await.unwrap();
         assert_eq!(parsed.status, 201);
         assert_eq!(parsed.header("x-vpn-client-ip"), Some("10.0.0.7"));
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use super::*;
+    use crate::vpn::transport::{TransportReader, TransportWriter};
+    use async_trait::async_trait;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+    use std::io;
+
+    /// A server that sends `stream` in reads of the given sizes, used in turn,
+    /// then repeats `forever`, or closes when that is empty.
+    struct Server {
+        stream: Vec<u8>,
+        sent: usize,
+        reads: Vec<usize>,
+        turn: usize,
+        forever: Vec<u8>,
+    }
+
+    impl Server {
+        fn new(stream: impl Into<Vec<u8>>, reads: &[usize]) -> Self {
+            Self {
+                stream: stream.into(),
+                sent: 0,
+                reads: reads.to_vec(),
+                turn: 0,
+                forever: Vec::new(),
+            }
+        }
+
+        fn respond(&mut self) -> Result<HttpResponse, F5Error> {
+            // The server never waits, so one poll reads the whole response.
+            match tokio_test::task::spawn(read_response(self)).poll() {
+                std::task::Poll::Ready(response) => response,
+                std::task::Poll::Pending => panic!("the client waits for nothing"),
+            }
+        }
+
+        /// What the client was given after the body, plus what it left unread.
+        fn after_body(&self, response: &HttpResponse) -> Vec<u8> {
+            [&response.leftover, &self.stream[self.sent..]].concat()
+        }
+    }
+
+    #[async_trait]
+    impl Transport for Server {
+        async fn send(&mut self, _data: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.sent == self.stream.len() {
+                self.stream = self.forever.clone();
+                self.sent = 0;
+            }
+            let size = self.reads[self.turn % self.reads.len()];
+            self.turn += 1;
+            assert!(self.turn < 10_000, "the client reads without a bound");
+            let n = size.min(buf.len()).min(self.stream.len() - self.sent);
+            buf[..n].copy_from_slice(&self.stream[self.sent..self.sent + n]);
+            self.sent += n;
+            Ok(n)
+        }
+
+        fn split(self: Box<Self>) -> (Box<dyn TransportReader>, Box<dyn TransportWriter>) {
+            unreachable!("the HTTP phase never splits the connection")
+        }
+    }
+
+    fn reads() -> impl Strategy<Value = Vec<usize>> {
+        vec(prop_oneof![1usize..40, Just(4096)], 1..6)
+    }
+
+    fn bytes() -> impl Strategy<Value = Vec<u8>> {
+        vec(prop_oneof![any::<u8>(), Just(b'\r'), Just(b'\n')], 0..200)
+    }
+
+    /// `body` in the chunked transfer coding, in chunks of the given sizes.
+    fn chunked(mut body: &[u8], sizes: &[usize]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for size in sizes.iter().cycle() {
+            let (chunk, rest) = body.split_at((*size).min(body.len()));
+            out.extend(format!("{:X};note=\"x\"\r\n", chunk.len()).bytes());
+            if chunk.is_empty() {
+                break;
+            }
+            out.extend(chunk);
+            out.extend(b"\r\n");
+            body = rest;
+        }
+        out.extend(b"Checksum: none\r\n\r\n");
+        out
+    }
+
+    proptest! {
+        #[test]
+        fn a_response_with_a_length_reads_the_same_however_it_is_split(
+            status in 200u16..204,
+            cookies in vec("[!-:<-~]{1,20}", 0..4),
+            body in bytes(),
+            next in bytes(),
+            reads in reads(),
+        ) {
+            let mut stream = format!("HTTP/1.1 {status} OK\r\n");
+            for cookie in &cookies {
+                stream.push_str(&format!("Set-Cookie: {cookie}\r\n"));
+            }
+            stream.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+            let mut server = Server::new([stream.as_bytes(), &body, &next].concat(), &reads);
+
+            let response = server.respond().unwrap();
+
+            prop_assert_eq!(response.status, status);
+            prop_assert_eq!(response.header_all("SET-COOKIE"), cookies);
+            prop_assert_eq!(server.after_body(&response), next);
+            prop_assert_eq!(response.body, body);
+        }
+
+        #[test]
+        fn a_chunked_response_reads_the_same_however_it_is_split(
+            body in bytes(),
+            sizes in vec(1usize..60, 1..5),
+            next in bytes(),
+            reads in reads(),
+        ) {
+            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let mut server = Server::new([head, &chunked(&body, &sizes)[..], &next].concat(), &reads);
+
+            let response = server.respond().unwrap();
+
+            prop_assert_eq!(server.after_body(&response), next);
+            prop_assert_eq!(response.body, body);
+        }
+
+        #[test]
+        fn no_byte_after_the_tunnel_upgrade_is_lost(
+            coding in prop_oneof![
+                Just(""),
+                Just("Content-Length: 0\r\n"),
+                Just("Transfer-Encoding: chunked\r\n"),
+            ],
+            ppp in bytes(),
+            reads in reads(),
+        ) {
+            let head = format!("HTTP/1.1 200 OK\r\nX-VPN-client-IP: 192.0.2.7\r\n{coding}\r\n");
+            let mut server = Server::new([head.as_bytes(), &ppp].concat(), &reads);
+
+            let response = server.respond().unwrap();
+
+            prop_assert_eq!(server.after_body(&response), ppp);
+            prop_assert!(response.body.is_empty());
+        }
+
+        #[test]
+        fn a_response_without_a_length_runs_to_the_end_of_the_connection(
+            body in bytes(),
+            reads in reads(),
+        ) {
+            let head = b"HTTP/1.0 200 OK\r\nServer: x\r\n\r\n";
+            let response = Server::new([head, &body[..]].concat(), &reads).respond().unwrap();
+            prop_assert_eq!(response.body, body);
+            prop_assert!(response.wants_close);
+        }
+
+        #[test]
+        fn a_response_cut_short_is_an_error(
+            body in vec(any::<u8>(), 1..200),
+            in_chunks in any::<bool>(),
+            cut in any::<prop::sample::Index>(),
+            reads in reads(),
+        ) {
+            let (header, body) = match in_chunks {
+                true => ("Transfer-Encoding: chunked".to_string(), chunked(&body, &[50])),
+                false => (format!("Content-Length: {}", body.len()), body),
+            };
+            let head = format!("HTTP/1.1 200 OK\r\n{header}\r\n\r\n");
+            let mut stream = [head.as_bytes(), &body].concat();
+            stream.truncate(cut.index(stream.len()));
+            prop_assert!(Server::new(stream, &reads).respond().is_err());
+        }
+
+        #[test]
+        fn no_bytes_panic_the_client(head in "\\PC{0,80}", rest in bytes(), reads in reads()) {
+            for start in [
+                "",
+                "HTTP/1.1 200 OK\r\n",
+                "HTTP/1.1 304 X\r\nTransfer-Encoding: chunked\r\n",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n",
+            ] {
+                let head = format!("{start}{head}\r\n\r\n");
+                let _ = Server::new([head.as_bytes(), &rest].concat(), &reads).respond();
+            }
+        }
+
+        #[test]
+        fn a_post_pads_the_body_length_to_a_multiple_of_64(body in "[ -~]{0,300}") {
+            let request = HttpRequest::post_form("/login", "vpn.example.com:443", body.clone());
+            let wire = String::from_utf8(request.to_bytes()).unwrap();
+            let (head, sent) = wire.split_once("\r\n\r\n").unwrap();
+            let header = |name: &str| {
+                head.lines().find_map(|line| line.strip_prefix(name)).unwrap()
+            };
+            prop_assert_eq!(sent, &body);
+            prop_assert_eq!(header("Content-Length: "), body.len().to_string());
+            prop_assert_eq!(header("Host: "), "vpn.example.com");
+            let pad = header("X-Pad: ").len();
+            prop_assert!(pad >= 1 && (pad + body.len()) % 64 == 0, "pad {pad}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_never_stops_sending_gets_an_error() {
+        let ok = "HTTP/1.1 200 OK\r\n";
+        let chunks = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        for (start, forever) in [
+            (String::new(), "x"),
+            (ok.to_string(), "A: b\r\n"),
+            (format!("{ok}\r\n"), "x"),
+            (format!("{ok}Content-Length: 99999999999\r\n\r\n"), "x"),
+            (chunks.to_string(), "1"),
+            (chunks.to_string(), "1000\r\n"),
+            (format!("{chunks}FFFFFFFFFFFFFFFF\r\n"), "x"),
+            (format!("{chunks}0\r\n"), "A: b\r\n"),
+        ] {
+            let mut server = Server::new(start.clone(), &[4096]);
+            server.forever = forever.repeat(4096).into_bytes();
+            assert!(server.respond().is_err(), "{start:?} then {forever:?}...");
+        }
+
+        // Chunks that are all well formed, in more than the limit.
+        let mut server = Server::new(chunks, &[4096]);
+        server.forever = [b"1000\r\n", &[b'x'; 0x1000][..], b"\r\n"].concat();
+        assert!(server.respond().is_err());
     }
 }

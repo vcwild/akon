@@ -24,19 +24,27 @@ pub mod config;
 pub mod dns;
 pub mod framing;
 pub mod http;
+pub(crate) mod liveness;
 pub mod ppp;
 pub mod teardown;
 pub mod tls_transport;
 
 // In-process netlink for rootless TUN/route configuration. Linux-only.
 #[cfg(target_os = "linux")]
+pub mod child;
+
+#[cfg(target_os = "linux")]
 pub mod netlink;
+
+// Watches the physical network and keeps the server pin. Linux-only.
+#[cfg(target_os = "linux")]
+pub mod netwatch;
 
 // Real Linux TUN device (production data plane). Linux-only.
 #[cfg(target_os = "linux")]
 pub mod tun;
 
-pub use backend::NativeF5Backend;
+pub use backend::{NativeF5Backend, ResumeError};
 pub use teardown::{HostTeardownPlan, TeardownReport};
 pub use tls_transport::TlsTransport;
 
@@ -62,6 +70,11 @@ pub enum F5Error {
     /// HTTP auth did not yield the required F5 session cookies.
     #[error("authentication failed: {0}")]
     AuthFailed(String),
+
+    /// The server answered the login with something other than a verdict on the
+    /// credentials, as it does while it starts.
+    #[error("the login is not available: {0}")]
+    LoginUnavailable(String),
 
     /// The F5 options/profile XML was missing required fields.
     #[error("invalid F5 config: {0}")]

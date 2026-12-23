@@ -30,6 +30,11 @@ pub struct HostTeardownPlan {
     /// routes (address, default-halves, split routes).
     #[serde(default)]
     pub device: Option<String>,
+    /// The index of `device`. The kernel deletes the tun when its akon dies, and
+    /// another VPN can take the name. The index tells the two apart. `None` in a
+    /// plan from akon 2.
+    #[serde(default)]
+    pub ifindex: Option<u32>,
     /// Non-device-bound routes to delete explicitly. Each entry is a destination
     /// (CIDR or IP) we added that does NOT die with the interface — notably the
     /// `server/32 via <gw>` pin.
@@ -46,6 +51,12 @@ pub struct HostTeardownPlan {
 }
 
 impl HostTeardownPlan {
+    /// Whether the interface that has the tun's name now, with index `current`,
+    /// belongs to another program.
+    fn device_is_foreign(&self, current: Option<u32>) -> bool {
+        matches!((self.ifindex, current), (Some(ours), Some(current)) if ours != current)
+    }
+
     /// True if the plan records no mutations (nothing to undo).
     pub fn is_empty(&self) -> bool {
         self.device.is_none()
@@ -71,6 +82,7 @@ pub struct TeardownReport {
 /// device-bound routes). Every step is best-effort and idempotent.
 #[cfg(target_os = "linux")]
 pub fn teardown_host(plan: &HostTeardownPlan) -> TeardownReport {
+    use crate::vpn::f5::child::status_blocking;
     use crate::vpn::f5::netlink::{if_nametoindex, NetlinkSocket};
     use std::process::Command;
 
@@ -81,25 +93,29 @@ pub fn teardown_host(plan: &HostTeardownPlan) -> TeardownReport {
     //    (D-Bus/polkit) — NOT CAP_NET_ADMIN — so the `resolvectl` child is fine
     //    rootless. resolved also auto-reverts when the link disappears; we do it
     //    explicitly for resolvconf hosts and to flush caches.
-    if let Some(iface) = &plan.dns_iface {
-        // Use `.output()` (not `.status()`) so the child's stderr is captured,
-        // not echoed to our terminal: when the tun link is already gone (e.g.
-        // teardown replay after SIGKILL, or the link was removed first) resolved
-        // prints `Failed to resolve interface "tunN": No such device`. That is
-        // benign — resolved auto-reverts DNS when the link disappears — so we
-        // swallow the noise rather than surface a scary line to the user.
-        let reverted = Command::new("resolvectl")
-            .args(["revert", iface])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if reverted {
-            report.actions.push(format!("reverted DNS on {iface}"));
+    let foreign =
+        plan.device_is_foreign(plan.device.as_deref().and_then(|d| if_nametoindex(d).ok()));
+    if let Some(iface) = plan.dns_iface.as_ref().filter(|_| !foreign) {
+        // The child output is discarded: when the tun link is already gone
+        // (teardown replay after SIGKILL, or the link was removed first)
+        // resolved prints `Failed to resolve interface "tunN": No such device`.
+        // That is benign, because resolved reverts DNS when the link disappears.
+        // Each child is killed after 5 s. When the revert times out the system
+        // bus is stuck, so the flush is skipped and the teardown moves on.
+        match status_blocking(Command::new("resolvectl").args(["revert", iface])) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => report
+                .warnings
+                .push(format!("DNS on {iface} not reverted: {e}")),
+            revert => {
+                if revert.map(|status| status.success()).unwrap_or(false) {
+                    report.actions.push(format!("reverted DNS on {iface}"));
+                }
+                // resolvconf fallback (no-op if not present).
+                let _ = status_blocking(Command::new("resolvconf").args(["-d", iface]));
+                let _ = status_blocking(Command::new("resolvectl").arg("flush-caches"));
+                report.actions.push("flushed DNS caches".to_string());
+            }
         }
-        // resolvconf fallback (no-op if not present); also output-captured.
-        let _ = Command::new("resolvconf").args(["-d", iface]).output();
-        let _ = Command::new("resolvectl").arg("flush-caches").output();
-        report.actions.push("flushed DNS caches".to_string());
     }
 
     // Open one netlink socket for the link/route operations (in-process, so it
@@ -138,7 +154,7 @@ pub fn teardown_host(plan: &HostTeardownPlan) -> TeardownReport {
     // 4) Delete the tun interface LAST via netlink. This reaps the address and
     //    all device-bound routes (default-halves + split routes). A missing
     //    device (ENODEV) is treated as success by `link_del`.
-    if let Some(dev) = &plan.device {
+    if let Some(dev) = plan.device.as_ref().filter(|_| !foreign) {
         match (nl.as_mut(), if_nametoindex(dev)) {
             (Some(sock), Ok(ifindex)) => match sock.link_del(ifindex) {
                 Ok(()) => report.actions.push(format!(
@@ -193,9 +209,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tun_with_another_index_belongs_to_another_program() {
+        let plan = |ifindex| HostTeardownPlan {
+            device: Some("tun0".into()),
+            ifindex,
+            ..Default::default()
+        };
+
+        assert!(plan(Some(7)).device_is_foreign(Some(9)));
+        assert!(!plan(Some(7)).device_is_foreign(Some(7)));
+        assert!(!plan(Some(7)).device_is_foreign(None), "it is gone");
+        assert!(!plan(None).device_is_foreign(Some(9)), "a plan from akon 2");
+    }
+
+    #[test]
     fn plan_round_trips_through_json() {
         let plan = HostTeardownPlan {
             device: Some("tun0".into()),
+            ifindex: Some(7),
             extra_routes: vec!["203.0.113.10/32".into()],
             rp_filter_restore: vec![
                 ("net.ipv4.conf.all.rp_filter".into(), "1".into()),
@@ -266,6 +297,7 @@ mod tests {
         // TEST-NET route so it never touches anything real on the host.
         let plan = HostTeardownPlan {
             device: Some("akon-nope0".into()),
+            ifindex: None,
             extra_routes: vec!["192.0.2.123/32".into()],
             rp_filter_restore: vec![],
             // A bogus DNS interface: reverting it makes `resolvectl` emit

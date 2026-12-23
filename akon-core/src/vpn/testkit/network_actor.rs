@@ -1,4 +1,4 @@
-//! Network actor — controls health-check reachability over time.
+//! Network actor — controls simulated reachability over time.
 //!
 //! [`NetworkActor`] lets a scenario script connectivity (reachable /
 //! unreachable / a per-poll sequence) so the reconnection logic can be
@@ -8,9 +8,9 @@
 /// Outcome of a single connectivity poll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reachability {
-    /// The endpoint responded (health check would succeed).
+    /// The tunnel carried traffic.
     Up,
-    /// The endpoint was unreachable (health check would fail).
+    /// The tunnel stopped carrying traffic.
     Down,
 }
 

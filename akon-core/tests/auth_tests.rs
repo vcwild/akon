@@ -2,9 +2,8 @@
 //!
 //! Tests OTP secret validation and TOTP generation.
 
-use akon_core::auth::keyring;
 use akon_core::error::OtpError;
-use akon_core::types::{OtpSecret, TotpToken}; // Importing keyring module for testing
+use akon_core::types::{OtpSecret, TotpToken};
 
 #[test]
 fn test_valid_base32_secret() {
@@ -85,39 +84,4 @@ fn test_totp_token_8_digits() {
     let token = TotpToken::new("12345678".to_string());
     assert_eq!(token.expose().len(), 8);
     assert!(token.expose().chars().all(|c| c.is_ascii_digit()));
-}
-
-#[test]
-fn test_delete_otp_secret_always_succeeds() {
-    // The delete function is currently a stub that always returns Ok(())
-    // This test ensures it doesn't panic and returns success
-    let result = keyring::delete_otp_secret("test_user");
-    assert!(result.is_ok());
-}
-
-#[test]
-fn test_keyring_service_unavailable_error() {
-    // Test that keyring operations return appropriate errors when service is unavailable
-    // This tests the error handling path when Entry::new fails
-    // Note: This test may pass or fail depending on system keyring availability
-    let result = akon_core::auth::keyring::has_otp_secret("test_user_nonexistent");
-    // We don't assert the exact result since it depends on keyring availability
-    // The important thing is that it doesn't panic
-    let _ = result; // Just ensure the function call doesn't panic
-}
-
-#[test]
-fn test_store_otp_secret_error_handling() {
-    // Test that store_otp_secret handles errors gracefully
-    let result = akon_core::auth::keyring::store_otp_secret("test_user", "test_secret");
-    // The result depends on keyring availability, but it should not panic
-    let _ = result; // Just ensure the function call doesn't panic
-}
-
-#[test]
-fn test_retrieve_otp_secret_error_handling() {
-    // Test that retrieve_otp_secret handles errors gracefully
-    let result = akon_core::auth::keyring::retrieve_otp_secret("test_user");
-    // The result depends on keyring availability, but it should not panic
-    let _ = result; // Just ensure the function call doesn't panic
 }

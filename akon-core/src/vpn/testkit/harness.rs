@@ -9,7 +9,7 @@
 //! The harness records every observed [`LifecycleEvent`] into a [`Timeline`]
 //! that provides ordered sub-sequence assertions with clear failure messages.
 
-use crate::vpn::backend::{LifecycleEvent, VpnBackend};
+use crate::vpn::backend::{LifecycleEvent, TunnelFault, VpnBackend};
 use crate::vpn::testkit::network_actor::Reachability;
 use crate::vpn::testkit::scenario::Scenario;
 use std::time::Duration;
@@ -133,7 +133,7 @@ impl<B: VpnBackend> TestHarness<B> {
     /// After connecting, the harness polls the scenario's [`NetworkActor`] for
     /// the derived budget, synthesizing `HealthDegraded`/`Reconnecting`/
     /// `Connected` transitions when reachability changes — modelling how the
-    /// health checker + reconnection logic would react, without any real
+    /// liveness timers and the recovery ladder would react, without any real
     /// network. Finally, if the scenario asks to disconnect, the backend is
     /// torn down.
     pub async fn run(&mut self, scenario: Scenario) -> Timeline {
@@ -207,7 +207,9 @@ impl<B: VpnBackend> TestHarness<B> {
                     }
                     Reachability::Down => {
                         if currently_healthy {
-                            timeline.push(LifecycleEvent::HealthDegraded);
+                            timeline.push(LifecycleEvent::HealthDegraded {
+                                fault: TunnelFault::Silent,
+                            });
                             currently_healthy = false;
                         }
                     }

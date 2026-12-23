@@ -386,7 +386,7 @@ async fn run_hold_open_inner(hold_secs: u64) {
     let backend = NativeF5Backend::with_factory_and_parts(
         factory,
         Box::new(tun),
-        Box::new(SystemDnsApplier::detect()),
+        Box::new(SystemDnsApplier::detect().await),
         host.clone(),
     );
 
@@ -569,7 +569,7 @@ async fn run_soak_inner() {
     let mut backend = NativeF5Backend::with_factory_and_parts(
         factory,
         Box::new(tun),
-        Box::new(SystemDnsApplier::detect()),
+        Box::new(SystemDnsApplier::detect().await),
         host.clone(),
     );
 

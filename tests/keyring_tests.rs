@@ -1,7 +1,8 @@
 //! Integration tests for keyring operations
 //!
 //! Tests keyring store/retrieve/has/delete operations using the actual
-//! GNOME Keyring backend. These tests require a running GNOME Keyring daemon.
+//! GNOME Keyring backend. They run only with `AKON_RUN_KEYRING_TESTS=1`,
+//! because they write to the session keyring.
 
 use akon_core::auth::keyring;
 use akon_core::error::AkonError;
@@ -9,8 +10,20 @@ use akon_core::error::AkonError;
 const TEST_USERNAME: &str = "__akon_test_user__";
 const TEST_SECRET: &str = "JBSWY3DPEHPK3PXP";
 
+/// These tests write to the session keyring, so they run only on request.
+fn keyring_tests_enabled() -> bool {
+    let enabled = std::env::var("AKON_RUN_KEYRING_TESTS").as_deref() == Ok("1");
+    if !enabled {
+        eprintln!("skipping: set AKON_RUN_KEYRING_TESTS=1 to use the session keyring");
+    }
+    enabled
+}
+
 #[test]
 fn test_keyring_store_and_retrieve() {
+    if !keyring_tests_enabled() {
+        return;
+    }
     // Skip test if keyring is not available
     if let Err(AkonError::Keyring(_)) =
         keyring::store_otp_secret("__akon_availability_test__", "test")
@@ -44,6 +57,9 @@ fn test_keyring_store_and_retrieve() {
 
 #[test]
 fn test_keyring_has_nonexistent() {
+    if !keyring_tests_enabled() {
+        return;
+    }
     // Skip test if keyring is not available
     if let Err(AkonError::Keyring(_)) =
         keyring::store_otp_secret("__akon_availability_test__", "test")

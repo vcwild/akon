@@ -2,11 +2,8 @@
 //!
 //! Native, in-process F5 BIG-IP SSL VPN backend and connection state management.
 
-pub mod state;
-
-// Network interruption detection and automatic reconnection
-pub mod health_check;
-pub mod reconnection;
+// Recovery of a dead tunnel: the resume and login ladder.
+pub mod recovery;
 
 // Backend-agnostic connection boundary (durable abstraction).
 // Implemented by the native F5 backend and validated by the test actors framework.

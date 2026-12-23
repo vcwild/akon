@@ -12,6 +12,8 @@
 
 use async_trait::async_trait;
 use std::io;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// A bidirectional, ordered, reliable byte stream.
 ///
@@ -32,6 +34,92 @@ pub trait Transport: Send {
     async fn close(&mut self) -> io::Result<()> {
         Ok(())
     }
+
+    /// Split into halves that can run in separate tasks, so a send that waits
+    /// for room in the socket buffer never holds up a receive.
+    fn split(self: Box<Self>) -> (Box<dyn TransportReader>, Box<dyn TransportWriter>);
+
+    /// A reader of the connection's [`SendState`], or `None` when the
+    /// connection has no kernel socket to ask.
+    fn send_watch(&self) -> Option<Box<dyn SendWatch>> {
+        None
+    }
+
+    /// The local address of the connection, when it has one.
+    fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+}
+
+/// What the kernel reports about data sent on a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendState {
+    /// Segments sent and not yet acknowledged.
+    pub unacked: u32,
+    /// Time since the last acknowledgement arrived.
+    pub since_last_ack: Duration,
+}
+
+/// Reads the [`SendState`] of one connection.
+pub trait SendWatch: Send {
+    /// Read the current state.
+    fn read(&self) -> io::Result<SendState>;
+
+    /// The kernel's view of the connection on one line, for the log.
+    fn describe(&self) -> Option<String> {
+        None
+    }
+}
+
+/// The receiving half of a split [`Transport`].
+#[async_trait]
+pub trait TransportReader: Send {
+    /// Read up to `buf.len()` bytes. `Ok(0)` means the peer closed the stream.
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+/// The sending half of a split [`Transport`].
+#[async_trait]
+pub trait TransportWriter: Send {
+    /// Write the entire buffer, returning once all bytes are flushed.
+    async fn send(&mut self, data: &[u8]) -> io::Result<()>;
+
+    /// Close the sending direction. Idempotent.
+    async fn close(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Split any byte stream, such as a TLS stream, into transport halves.
+pub fn split_io<S>(stream: S) -> (Box<dyn TransportReader>, Box<dyn TransportWriter>)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (reader, writer) = tokio::io::split(stream);
+    (Box::new(IoReader(reader)), Box::new(IoWriter(writer)))
+}
+
+struct IoReader<R>(R);
+
+#[async_trait]
+impl<R: AsyncRead + Send + Unpin> TransportReader for IoReader<R> {
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).await
+    }
+}
+
+struct IoWriter<W>(W);
+
+#[async_trait]
+impl<W: AsyncWrite + Send + Unpin> TransportWriter for IoWriter<W> {
+    async fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.0.write_all(data).await?;
+        self.0.flush().await
+    }
+
+    async fn close(&mut self) -> io::Result<()> {
+        self.0.shutdown().await
+    }
 }
 
 /// Creates fresh [`Transport`] connections on demand.
@@ -43,7 +131,7 @@ pub trait Transport: Send {
 /// production and an in-memory implementation (backed by the fake F5 server) in
 /// tests.
 #[async_trait]
-pub trait TransportFactory: Send {
+pub trait TransportFactory: Send + Sync {
     /// Open a new connection to the configured server.
     async fn connect(&self) -> io::Result<Box<dyn Transport>>;
 }

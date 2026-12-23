@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use akon_core::vpn::backend::{Credentials, LifecycleEvent, VpnBackend};
 use akon_core::vpn::f5::dns::{DnsApplier, SystemDnsApplier};
-use akon_core::vpn::f5::tls_transport::TlsTransport;
+use akon_core::vpn::f5::tls_transport::{client_config, TlsTransport};
 use akon_core::vpn::f5::NativeF5Backend;
 use akon_core::vpn::transport::TunConfig;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -41,11 +41,7 @@ fn client_config_trusting(ca_path: &str) -> Result<Arc<ClientConfig>, String> {
     for item in rustls_pemfile::certs(&mut reader).flatten() {
         let _ = roots.add(item);
     }
-    Ok(Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    ))
+    Ok(Arc::new(client_config(roots)))
 }
 
 #[tokio::main]
@@ -98,7 +94,7 @@ async fn run() -> Result<akon_core::vpn::f5::dns::DnsBackend, String> {
     }
 
     // --- 2. Exercise the real distro DNS applier ---
-    let mut dns = SystemDnsApplier::detect();
+    let mut dns = SystemDnsApplier::detect().await;
     let backend_kind = dns.backend();
     eprintln!("client: detected DNS backend = {backend_kind:?}");
 
@@ -112,11 +108,12 @@ async fn run() -> Result<akon_core::vpn::f5::dns::DnsBackend, String> {
     };
 
     dns.apply(&iface, &dns_config)
+        .await
         .map_err(|e| format!("dns apply on {iface}: {e}"))?;
     eprintln!("client: DNS applied on {iface}");
 
     // Best-effort revert so we leave the container resolver as we found it.
-    let _ = dns.revert(&iface);
+    let _ = dns.revert(&iface).await;
 
     Ok(backend_kind)
 }

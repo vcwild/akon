@@ -5,7 +5,7 @@
 //! while [`crate::vpn::f5::NativeF5Backend`] drives the other — no real TLS,
 //! TCP, or network involved.
 
-use crate::vpn::transport::Transport;
+use crate::vpn::transport::{Transport, TransportReader, TransportWriter};
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::io;
@@ -122,6 +122,15 @@ impl Transport for MemoryTransport {
         self.outbound.close_sync();
         Ok(())
     }
+
+    fn split(self: Box<Self>) -> (Box<dyn TransportReader>, Box<dyn TransportWriter>) {
+        let reader = MemoryReader(self.inbound.clone());
+        let writer = MemoryWriter(self.outbound.clone());
+        // Dropping `self` would close the outbound channel. The writer half
+        // closes it on drop instead.
+        std::mem::forget(self);
+        (Box::new(reader), Box::new(writer))
+    }
 }
 
 impl Drop for MemoryTransport {
@@ -130,6 +139,38 @@ impl Drop for MemoryTransport {
     /// makes actor loops terminate deterministically in tests.
     fn drop(&mut self) {
         self.outbound.close_sync();
+    }
+}
+
+/// The receiving half of a split [`MemoryTransport`].
+struct MemoryReader(Channel);
+
+#[async_trait]
+impl TransportReader for MemoryReader {
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).await
+    }
+}
+
+/// The sending half of a split [`MemoryTransport`]. Dropping it closes the
+/// stream, like dropping the whole transport.
+struct MemoryWriter(Channel);
+
+#[async_trait]
+impl TransportWriter for MemoryWriter {
+    async fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.0.write(data).await
+    }
+
+    async fn close(&mut self) -> io::Result<()> {
+        self.0.close_sync();
+        Ok(())
+    }
+}
+
+impl Drop for MemoryWriter {
+    fn drop(&mut self) {
+        self.0.close_sync();
     }
 }
 

@@ -14,8 +14,9 @@
 //! (or on failure) before the parent has exited.
 //!
 //! Flow:
-//! 1. Parent generates PIN+OTP and passes it to the child via `AKON_VPN_PASSWORD`.
-//! 2. Parent spawns `akon vpn on --foreground` with stdio → log file.
+//! 1. Parent spawns `akon vpn on --foreground` with stdio → log file.
+//! 2. Child reads the PIN and TOTP secret from the keyring once and keeps them
+//!    in memory (ADR 0004).
 //! 3. Child connects; on `Connected` it writes `<ip>\t<device>` to a temp ready
 //!    file, then continues running the VPN in the background.
 //! 4. Parent polls the ready file (bounded: 60 s). On success, prints the
@@ -24,10 +25,8 @@
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use akon_core::auth::password::generate_password;
     use akon_core::config::VpnConfig;
     use akon_core::error::{AkonError, VpnError};
-    use akon_core::vpn::reconnection::ReconnectionPolicy;
     use colored::Colorize;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -53,21 +52,7 @@ mod imp {
     pub async fn run_vpn_on_background(
         config: &VpnConfig,
         state_path: &Path,
-        _reconnection: Option<ReconnectionPolicy>,
     ) -> Result<(), AkonError> {
-        // Generate PIN+OTP now (as the current user, keyring accessible).
-        let password = match std::env::var("AKON_VPN_PASSWORD") {
-            Ok(p) if !p.trim().is_empty() => p,
-            _ => generate_password(&config.username)
-                .map_err(|e| {
-                    AkonError::Vpn(VpnError::ConnectionFailed {
-                        reason: format!("Failed to generate password: {e}"),
-                    })
-                })?
-                .expose()
-                .to_string(),
-        };
-
         // A temp file the child writes to once Connected (or on failure).
         // Format on success: "OK\t<ip>\t<device>"
         // Format on failure: "FAIL\t<error message>"
@@ -104,11 +89,10 @@ mod imp {
             })
         })?;
 
-        // Build the child argv. Pass reconnection serialised if present.
+        // Build the child argv.
         let mut child_cmd = std::process::Command::new(&exe);
         child_cmd
             .args(["vpn", "on", "--foreground"])
-            .env("AKON_VPN_PASSWORD", &password)
             .env("AKON_STATE_FILE", state_path.as_os_str())
             .env("AKON_BACKGROUND_READY_FILE", ready_file.as_os_str())
             .stdin(Stdio::null())
@@ -129,25 +113,35 @@ mod imp {
             config.server.bright_yellow()
         );
 
-        let _child = child_cmd.spawn().map_err(|e| {
+        // The child's own lines start here; an early exit reports the last one.
+        let log_start = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        let mut child = child_cmd.spawn().map_err(|e| {
             AkonError::Vpn(VpnError::ConnectionFailed {
                 reason: format!("Failed to spawn background VPN process: {e}"),
             })
         })?;
-        // Note: we intentionally do NOT call child.wait() — we want it to
-        // continue running after this function returns.
+        // The child keeps running after this function returns; `try_wait`
+        // below only notices when it exits before reporting.
 
-        // Poll for the ready file (bounded: 60 s). The child writes it once
-        // Connected or on failure.
-        let timeout = Duration::from_secs(60);
+        // Poll for the ready file. The child writes it once Connected or on
+        // failure. Its own limits add up to about 90 s: 30 for the keyring, 20
+        // for the login, and the rest for the name lookup, the connection and
+        // the host's DNS. An earlier end here would report a failure for a VPN
+        // that then connects.
+        const TIMEOUT: Duration = Duration::from_secs(95);
         let start = Instant::now();
         let ready = loop {
-            if start.elapsed() >= timeout {
-                break None;
-            }
             if let Ok(content) = fs::read_to_string(&ready_file) {
-                let _ = fs::remove_file(&ready_file);
                 break Some(content);
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                // The child may have written its result just before exiting.
+                break Some(fs::read_to_string(&ready_file).unwrap_or_else(|_| {
+                    format!("FAIL\t{}", early_exit_reason(&log_path, log_start, status))
+                }));
+            }
+            if start.elapsed() >= TIMEOUT {
+                break None;
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         };
@@ -192,16 +186,66 @@ mod imp {
             }
             _ => Err(AkonError::Vpn(VpnError::ConnectionFailed {
                 reason: format!(
-                    "VPN did not signal ready within 60s; check logs at {}",
+                    "VPN did not signal ready within {}s; check logs at {}",
+                    TIMEOUT.as_secs(),
                     log_path.display()
                 ),
             })),
         }
     }
+
+    /// Why the child exited before it reported: the last line it wrote to the
+    /// log, without its timestamp.
+    fn early_exit_reason(
+        log_path: &std::path::Path,
+        log_start: u64,
+        status: std::process::ExitStatus,
+    ) -> String {
+        use std::io::{Read, Seek, SeekFrom};
+
+        // A child that exits early writes a few lines. The limit is for a log
+        // path that is no plain file.
+        let mut tail = Vec::new();
+        let _ = fs::File::open(log_path).and_then(|mut log| {
+            log.seek(SeekFrom::Start(log_start))?;
+            log.take(64 * 1024).read_to_end(&mut tail)
+        });
+        let tail = String::from_utf8_lossy(&tail);
+        match tail.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+            Some(line) => super::strip_log_time(line).to_string(),
+            None => format!(
+                "the VPN process exited ({status}); check logs at {}",
+                log_path.display()
+            ),
+        }
+    }
+}
+
+/// A log line without the leading timestamp that the background log adds.
+#[cfg(target_os = "linux")]
+fn strip_log_time(line: &str) -> &str {
+    match line.split_once(' ') {
+        Some((time, rest)) if time.len() >= 20 && time.as_bytes().get(10) == Some(&b'T') => {
+            rest.trim_start()
+        }
+        _ => line,
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub use imp::run_vpn_on_background;
+pub use imp::{run_vpn_on_background, vpn_log_path};
+
+/// Leave the terminal's session before the parent returns the terminal, so that
+/// closing it does not send SIGHUP to the background akon. Until then a Ctrl-C in
+/// the terminal must still reach it. Does nothing in the foreground.
+#[cfg(target_os = "linux")]
+pub fn leave_terminal() {
+    if std::env::var_os("AKON_BACKGROUND_READY_FILE").is_some() {
+        if let Err(e) = nix::unistd::setsid() {
+            tracing::warn!("cannot leave the terminal's session: {e}");
+        }
+    }
+}
 
 /// Write the connect result to the ready file so the parent process (which
 /// spawned us as a background child) can read it and print the summary.
@@ -214,7 +258,8 @@ pub fn signal_ready(result: BackgroundReady) {
         BackgroundReady::Connected { ip, device } => format!("OK\t{ip}\t{device}"),
         BackgroundReady::Failed { message } => format!("FAIL\t{message}"),
     };
-    let _ = std::fs::write(path, content);
+    // The parent reads the file as soon as it exists, so it must be complete.
+    let _ = crate::cli::supervision::write_atomic(std::path::Path::new(&path), &content);
 }
 
 /// The result written to the ready file.
@@ -227,8 +272,19 @@ pub enum BackgroundReady {
 mod tests {
     use super::*;
 
+    // The tests share AKON_BACKGROUND_READY_FILE, a process-wide variable, and the
+    // test harness runs them on parallel threads. Each test holds this lock.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn signal_ready_writes_ok_format() {
+        let _env = env_lock();
         let tmp = std::env::temp_dir().join("akon_bg_test_ok.txt");
         let _ = std::fs::remove_file(&tmp);
         // Simulate running as background child.
@@ -245,6 +301,7 @@ mod tests {
 
     #[test]
     fn signal_ready_writes_fail_format() {
+        let _env = env_lock();
         let tmp = std::env::temp_dir().join("akon_bg_test_fail.txt");
         let _ = std::fs::remove_file(&tmp);
         std::env::set_var("AKON_BACKGROUND_READY_FILE", tmp.as_os_str());
@@ -259,11 +316,26 @@ mod tests {
 
     #[test]
     fn signal_ready_is_no_op_when_env_unset() {
+        let _env = env_lock();
         std::env::remove_var("AKON_BACKGROUND_READY_FILE");
         // Should not panic or write any file.
         signal_ready(BackgroundReady::Connected {
             ip: "1.2.3.4".into(),
             device: "tun0".into(),
         });
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn strip_log_time_drops_only_the_timestamp() {
+        assert_eq!(
+            strip_log_time("2026-12-22T14:54:39.190+01:00 Keyring error: PIN not found"),
+            "Keyring error: PIN not found"
+        );
+        assert_eq!(
+            strip_log_time("2026-12-22T14:54:39.189+01:00  INFO akon: loaded"),
+            "INFO akon: loaded"
+        );
+        assert_eq!(strip_log_time("Keyring error: x"), "Keyring error: x");
     }
 }

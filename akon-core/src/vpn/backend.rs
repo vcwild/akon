@@ -23,8 +23,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 pub struct Credentials {
     /// VPN username.
     pub username: String,
-    /// Pre-computed password (e.g. `PIN + OTP`).
-    pub password: String,
+    /// Pre-computed password (e.g. `PIN + OTP`), zeroed on drop and redacted
+    /// from `Debug`.
+    pub password: secrecy::SecretString,
 }
 
 impl Credentials {
@@ -32,7 +33,7 @@ impl Credentials {
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
             username: username.into(),
-            password: password.into(),
+            password: secrecy::Secret::new(password.into()),
         }
     }
 }
@@ -59,6 +60,32 @@ pub enum TermSignal {
     Graceful,
     /// Forced termination.
     Forced,
+}
+
+/// What showed that the tunnel connection stopped carrying traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TunnelFault {
+    /// The server closed the connection.
+    #[error("the server closed the tunnel connection")]
+    Closed,
+    /// The server ended the tunnel with an LCP Terminate-Request. The session
+    /// lives on.
+    #[error("the server ended the tunnel")]
+    Terminated,
+    /// A send on the connection failed.
+    #[error("a send on the tunnel connection failed")]
+    SendFailed,
+    /// A receive on the connection failed.
+    #[error("a receive on the tunnel connection failed")]
+    ReceiveFailed,
+    /// Sent data waited too long for an acknowledgement. The connection
+    /// stays open, since the path may come back.
+    #[error("the server stopped acknowledging sent data")]
+    Unacknowledged,
+    /// Nothing arrived for more than twice the server's poll interval. The
+    /// connection stays open, since the path may come back.
+    #[error("the server stopped sending data")]
+    Silent,
 }
 
 /// Why a connection ended.
@@ -108,8 +135,8 @@ pub enum LifecycleEvent {
     LinkUp { ip: IpAddr, device: String },
     /// The connection is fully usable.
     Connected { ip: IpAddr, device: String },
-    /// The link is believed unhealthy/down (from health checks).
-    HealthDegraded,
+    /// The tunnel connection stopped carrying traffic, or looks like it did.
+    HealthDegraded { fault: TunnelFault },
     /// A reconnection attempt is underway.
     Reconnecting { attempt: u32 },
     /// The connection ended normally.
@@ -135,7 +162,7 @@ impl LifecycleEvent {
             LifecycleEvent::SessionEstablished => "SessionEstablished",
             LifecycleEvent::LinkUp { .. } => "LinkUp",
             LifecycleEvent::Connected { .. } => "Connected",
-            LifecycleEvent::HealthDegraded => "HealthDegraded",
+            LifecycleEvent::HealthDegraded { .. } => "HealthDegraded",
             LifecycleEvent::Reconnecting { .. } => "Reconnecting",
             LifecycleEvent::Disconnected { .. } => "Disconnected",
             LifecycleEvent::Failed { .. } => "Failed",

@@ -3,6 +3,154 @@
 All notable changes to akon are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [3.0.0] — 2026-12-23
+
+akon now recovers a frozen tunnel by itself, usually within a few seconds.
+`--force` is no longer necessary. This release removes config keys, so read the
+upgrade notes before you install it.
+
+### Upgrade notes
+
+1. Delete the `[reconnection]` table from `~/.config/akon/config.toml`. This
+   step is optional, because akon 3.0.0 ignores the table.
+2. Install akon 3.0.0 with `make install` or with the `.deb` or `.rpm` package.
+3. Restart the VPN:
+
+   ```bash
+   akon vpn off && akon vpn on
+   ```
+
+4. Check the status:
+
+   ```bash
+   akon vpn status
+   ```
+
+   The output shows `Active: active (connected)`.
+
+If a script reads the output of `akon vpn status`, update it for the new
+wording and exit codes in the breaking changes below.
+
+### ⚠️ Breaking changes
+
+- **The `[reconnection]` table has no effect.** akon 3.0.0 removes all of its
+  keys:
+  - `max_attempts`, `base_interval_secs`, `backoff_multiplier` and
+    `max_interval_secs`. The recovery timing is built in.
+  - `health_check_endpoint`, `health_check_interval_secs` and
+    `consecutive_failures_threshold`. The periodic HTTP health check is gone.
+- **`akon setup` no longer asks for reconnection settings.**
+- **`akon vpn status` has new wording and a new exit code.** A connected VPN
+  shows `active (connected)` instead of `active (running)`. The new states are
+  `active (recovering)`, `active (waiting for network)`, `inactive (stopped)`
+  and `failed (frozen)`. The exit codes are:
+  - 0: connected, recovering or waiting for the network.
+  - 1: not connected, or stopped after recovery gave up.
+  - 2: the akon process died and left its state behind. `akon vpn off`
+    cleans up.
+  - 3: the supervisor is frozen. This code is new.
+
+### Added
+
+- **Detection of a dead tunnel without probe traffic.** akon reads the TCP
+  state of the tunnel connection. Sent data that waits 3 s for an
+  acknowledgement makes the path suspect. Silence for twice the poll interval
+  of the server plus 5 s also makes the path suspect. For a 30 s poll, that is
+  65 s.
+- **Session resume.** akon resumes the same session over a new connection,
+  usually in about 30 ms. The tun device, the routes and DNS stay in place.
+  akon logs in again only when the server refuses the resume. The gap between
+  logins starts at 35 s and doubles up to 5 minutes. akon stops after 15 failed
+  attempts in a row, and a network return starts that count again. When the
+  server ends a tunnel, akon resumes at once. A server does so 30 s after a
+  resume took over a tunnel that it still held.
+- **Network watch.** akon follows the physical network through rtnetlink.
+  While the network is down, recovery waits. When the network comes back, akon
+  restores the route to the VPN server. Then it resumes at once after a fault,
+  a sleep or a change of local address.
+- **Loop guard.** akon drops a packet for the VPN server that the routes send
+  into the tunnel.
+- **Supervisor state.** The supervisor writes its phase and a heartbeat to the
+  state file, and `akon vpn status` reports them. `akon vpn on` replaces a
+  frozen supervisor without `--force`.
+- **One akon at a time.** A supervisor holds a lock from before its login until
+  it exits. A second `akon vpn on` says that akon already connects, and stops.
+- **Clean stop on SIGTERM.** `akon vpn off` asks the supervisor to stop, and
+  the supervisor logs out of the VPN session. After 15 s, `akon vpn off` stops
+  the supervisor by force and restores the host network itself.
+- **Diagnostics.** Each line of the background log has a timestamp. When the
+  path turns suspect, akon logs the TCP state of the connection.
+
+### Changed
+
+- **akon reads the PIN and the TOTP secret once.** The supervisor keeps them in
+  locked memory for the whole session, so a recovery never waits for the
+  keyring. See `docs/adr/0004-keep-pin-and-totp-in-supervisor-memory.md`.
+- **`akon setup` stops a running VPN first.**
+- **Each connection step has a deadline.**
+  - TCP connect and TLS handshake: 2 s each.
+  - Each HTTP request: 5 s.
+  - `systemctl` and `resolvectl`: 5 s, then akon kills them.
+  - Netlink replies: 1 s.
+  - Keyring read: 30 s.
+  - Server name lookup: 10 s.
+- **The kernel ends a dead tunnel connection after 45 s.** akon sets
+  `TCP_USER_TIMEOUT` on the connection. Keepalive probes start after 35 s of
+  idle time.
+- **IPv6 is off on the tun device.** The tunnel carries IPv4 only, so the
+  kernel no longer sends router solicitations into it.
+- **Smaller binary.** akon no longer depends on `reqwest` or `url`. The release
+  binary goes from 5.8 MiB to 4.5 MiB.
+
+### Fixed
+
+- **`akon vpn off` during a connect.** It said that no VPN was active, and the
+  VPN came up afterwards. It now stops the akon that connects.
+- **Ctrl-C and `akon vpn off` during a login.** They waited for the login to
+  end. They now end it at once.
+- **Reused PID.** `akon vpn off` could stop another program that had the PID of
+  an akon that died.
+- **Closed terminal.** The VPN stopped when `akon vpn on` was the terminal's own
+  command and the terminal closed.
+- **Crash.** `akon vpn on` left the host changes of an akon that died in place.
+  It now undoes them first.
+- **Rejected credentials.** akon sent the same rejected credentials up to 15
+  times, which can lock an account. It now sends them once.
+- **Server restart.** A server that answers HTTP 503 while it starts no longer
+  counts as rejected credentials.
+- **Full disk.** The VPN stopped when the log file could not grow. akon now
+  drops log lines until the disk has space.
+- **Split routes.** The kernel refused a route such as `10.1.2.3/16`. A route
+  that held the server's own address sent the tunnel into itself. Both now work.
+- **Server answers.** akon now reads chunked HTTP bodies, quotes and entities in
+  login forms, and names that are not ASCII in the VPN profile. An answer that
+  is cut off is an error. An answer without an end no longer fills the memory.
+- **TOTP secrets.** akon refused a valid secret whose last character had unused
+  bits set.
+- **Keepalive replies.** Each Echo-Reply to the server carried a wrong magic
+  number and one byte too many.
+- **Logout.** akon sent the logout inside the tunnel, where the server ignores
+  it. Each stop left the session open on the server. akon now logs out over a
+  new connection.
+- **Split frames.** The data plane lost the frames that a TLS read split in
+  two, including the Echo-Requests of the server.
+- **Slow lookups.** akon resolved the server name for each request. A lookup
+  through a dead tunnel could hang for about 2 minutes. akon now resolves the
+  name once per session.
+- **Missing PIN.** `akon vpn on` reported a missing keyring entry only after a
+  60 s timeout. It now reports the error at once.
+
+### Development
+
+- TLA+ models check the order of the steps in recovery and in the `akon vpn`
+  commands. A Lean proof checks the retry rules. Property tests check the
+  protocol code with generated inputs. See `verification/` and ADR 0005.
+- The default test run no longer uses the session keyring. The tests that use
+  it run only with `AKON_RUN_KEYRING_TESTS=1`.
+- Namespace tests run `akon vpn on` against a test server and break the path.
+  They run only with `AKON_RUN_TUN_TESTS=1`.
+- `Cargo.lock` is in the repository.
+
 ## [2.1.1] — 2026-06-22
 
 ### Fixed
