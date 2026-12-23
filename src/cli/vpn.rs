@@ -1303,16 +1303,19 @@ pub async fn run_vpn_off() -> Result<(), AkonError> {
             .bold()
     );
     let cleanup = stop_recorded_session(&session, &state_path).await;
-    if let Some(problem) = cleanup.problem() {
-        print_warning(problem);
-        return Ok(());
-    }
-    if let Cleanup::Replayed(report) = &cleanup {
-        for action in &report.actions {
-            println!("   {} {}", "[CLEAN]".bright_green(), action);
+    match &cleanup {
+        Cleanup::Replayed(report) => {
+            for action in &report.actions {
+                println!("   {} {}", "[CLEAN]".bright_green(), action);
+            }
         }
-    } else {
-        print_warning("No teardown plan recorded; nothing host-level to reconcile");
+        Cleanup::NothingRecorded => {
+            print_warning("No teardown plan recorded; nothing host-level to reconcile");
+        }
+        Cleanup::LeftToAnotherAkon | Cleanup::Unknown => {
+            cleanup.print_problem();
+            return Ok(());
+        }
     }
     println!(
         "{} {}",
@@ -1340,10 +1343,9 @@ pub async fn stop_before_setup() -> Result<(), AkonError> {
         "[..]".bright_yellow(),
         "akon vpn on".bright_cyan()
     );
-    let cleanup = stop_recorded_session(&session, &state_path).await;
-    if let Some(problem) = cleanup.problem() {
-        print_warning(problem);
-    }
+    stop_recorded_session(&session, &state_path)
+        .await
+        .print_problem();
     Ok(())
 }
 
@@ -1373,15 +1375,15 @@ enum Cleanup {
 }
 
 impl Cleanup {
-    /// What the user must know when the host is not restored.
-    fn problem(&self) -> Option<&'static str> {
+    /// Say why the host is not restored, when it is not.
+    fn print_problem(&self) {
         match self {
-            Cleanup::Replayed(_) | Cleanup::NothingRecorded => None,
-            Cleanup::LeftToAnotherAkon => Some(
-                "An akon still controls the host's network, so this command undid nothing. \
-                 Run `akon vpn off` again to stop it",
+            Cleanup::Replayed(_) | Cleanup::NothingRecorded => {}
+            Cleanup::LeftToAnotherAkon => print_warning(
+                "An akon controls the host's network now, so its settings stay. Run \
+                 `akon vpn off` to stop it",
             ),
-            Cleanup::Unknown => Some(
+            Cleanup::Unknown => print_warning(
                 "akon hung and was killed, and there is no teardown plan to replay. Its route \
                  to the VPN server, `rp_filter` and DNS can remain. Restart the host to clear \
                  them",
@@ -1395,10 +1397,7 @@ impl Cleanup {
 /// akon has it, because the system may have given it to another program.
 fn find_session(state_path: &std::path::Path) -> Result<Option<RecordedSession>, AkonError> {
     let found = state_file::read(state_path);
-    #[cfg(target_os = "linux")]
-    let holder = lock::holder(state_path);
-    #[cfg(not(target_os = "linux"))]
-    let holder: Option<u64> = None;
+    let holder = lock_holder(state_path);
     let state = match found {
         Ok(StateFile::Recorded(state)) => Some(state),
         Ok(StateFile::Missing) => None,
@@ -1421,6 +1420,17 @@ fn find_session(state_path: &std::path::Path) -> Result<Option<RecordedSession>,
         (None, None) => None,
         (supervisor, state) => Some(RecordedSession { supervisor, state }),
     })
+}
+
+/// The akon that holds the lock. Only Linux has the lock.
+fn lock_holder(state_path: &std::path::Path) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return lock::holder(state_path);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state_path;
+        None
+    }
 }
 
 /// Whether this user may stop the process `pid`.
@@ -1447,11 +1457,7 @@ fn warn_about_foreign_state(state_path: &std::path::Path, owner: u32) {
 /// The error when another user's file is at the path of the state file while an
 /// akon runs that this user may stop. `None` when no such akon runs.
 fn hidden_session(state_path: &std::path::Path, owner: u32) -> Option<AkonError> {
-    #[cfg(target_os = "linux")]
-    let holder = lock::holder(state_path);
-    #[cfg(not(target_os = "linux"))]
-    let holder: Option<u64> = None;
-    let pid = holder.filter(|pid| may_signal(*pid))?;
+    let pid = lock_holder(state_path).filter(|pid| may_signal(*pid))?;
     Some(AkonError::Vpn(VpnError::ConnectionFailed {
         reason: format!(
             "akon (PID {pid}) runs, but {} belongs to another user (uid {owner}), so its \
