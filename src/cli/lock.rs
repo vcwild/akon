@@ -10,10 +10,11 @@
 //! stays: removing a lock file would let two processes lock two files of the
 //! same name.
 
-use crate::cli::supervision::is_running;
+use crate::cli::supervision::is_akon;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -46,6 +47,11 @@ impl SupervisorLock {
 }
 
 /// The running akon that holds the lock for `state_path`.
+///
+/// The PID in the file can be that of a dead akon, and another program can have
+/// it now: a command that only looks at the lock also holds it for a moment. So
+/// a PID counts only with akon's name, or when the kernel says that it holds the
+/// lock, as for a copy of akon with another name.
 pub fn holder(state_path: &Path) -> Option<u64> {
     let mut file = File::open(lock_path(state_path)).ok()?;
     if try_lock(&file).ok()? {
@@ -53,7 +59,27 @@ pub fn holder(state_path: &Path) -> Option<u64> {
     }
     let mut pid = String::new();
     file.read_to_string(&mut pid).ok()?;
-    pid.trim().parse().ok().filter(|pid| is_running(*pid))
+    let pid = pid.trim().parse().ok()?;
+    let inode = file.metadata().ok()?.ino();
+    let holds = || {
+        std::fs::read_to_string("/proc/locks").is_ok_and(|locks| holds_flock(&locks, pid, inode))
+    };
+    (is_akon(pid) || holds()).then_some(pid)
+}
+
+/// Whether `/proc/locks` lists an flock of process `pid` on file `inode`. A line
+/// reads `1: FLOCK  ADVISORY  WRITE 4321 00:2d:77 0 EOF`. The device is left
+/// out, because btrfs shows another one there than in the file's metadata.
+fn holds_flock(locks: &str, pid: u64, inode: u64) -> bool {
+    locks.lines().any(
+        |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+            [_, "FLOCK", _, "WRITE", holder, file, ..] => {
+                holder.parse() == Ok(pid)
+                    && file.rsplit(':').next().map(str::parse) == Some(Ok(inode))
+            }
+            _ => false,
+        },
+    )
 }
 
 fn lock_path(state_path: &Path) -> PathBuf {
@@ -139,6 +165,38 @@ mod tests {
 
         // This test process is no `akon`, as a renamed copy is not.
         assert_eq!(holder(&path), Some(u64::from(std::process::id())));
+    }
+
+    #[test]
+    fn an_old_pid_that_another_program_has_now_is_no_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(&dir);
+        let mut program = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        std::fs::write(lock_path(&path), program.id().to_string()).unwrap();
+        // Another command looks at the lock at the same moment.
+        let looking = open(&path).unwrap();
+        assert!(try_lock(&looking).unwrap());
+
+        let found = holder(&path);
+
+        program.kill().unwrap();
+        program.wait().unwrap();
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn only_a_held_flock_on_the_same_file_counts() {
+        let locks = "1: FLOCK  ADVISORY  WRITE 4321 00:2d:77 0 EOF\n\
+                     1: -> FLOCK  ADVISORY  WRITE 5000 00:2d:77 0 EOF\n\
+                     2: POSIX  ADVISORY  WRITE 6000 00:2d:77 0 EOF\n";
+        assert!(holds_flock(locks, 4321, 77));
+        assert!(!holds_flock(locks, 4321, 78));
+        assert!(!holds_flock(locks, 5000, 77), "it waits for the lock");
+        assert!(!holds_flock(locks, 6000, 77), "another kind of lock");
+        assert!(!holds_flock("", 4321, 77));
     }
 
     #[tokio::test]
