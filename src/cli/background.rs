@@ -128,7 +128,7 @@ mod imp {
         // for the login, and the rest for the name lookup, the connection and
         // the host's DNS. An earlier end here would report a failure for a VPN
         // that then connects.
-        let timeout = Duration::from_secs(95);
+        const TIMEOUT: Duration = Duration::from_secs(95);
         let start = Instant::now();
         let ready = loop {
             if let Ok(content) = fs::read_to_string(&ready_file) {
@@ -140,7 +140,7 @@ mod imp {
                     format!("FAIL\t{}", early_exit_reason(&log_path, log_start, status))
                 }));
             }
-            if start.elapsed() >= timeout {
+            if start.elapsed() >= TIMEOUT {
                 break None;
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -186,7 +186,8 @@ mod imp {
             }
             _ => Err(AkonError::Vpn(VpnError::ConnectionFailed {
                 reason: format!(
-                    "VPN did not signal ready within 60s; check logs at {}",
+                    "VPN did not signal ready within {}s; check logs at {}",
+                    TIMEOUT.as_secs(),
                     log_path.display()
                 ),
             })),

@@ -33,51 +33,59 @@ impl SupervisorLock {
     pub async fn acquire(state_path: &Path, patience: Duration) -> io::Result<Option<Self>> {
         let mut file = open(state_path)?;
         let deadline = tokio::time::Instant::now() + patience;
-        while !try_lock(&file)? {
+        while !try_lock(&file, libc::LOCK_EX)? {
             if tokio::time::Instant::now() >= deadline {
                 return Ok(None);
             }
             tokio::time::sleep(RETRY).await;
         }
-        file.set_len(0)?;
-        file.rewind()?;
-        write!(file, "{}", std::process::id())?;
+        // Another user's file cannot take the PID. The lock works without it.
+        let _ = record_pid(&mut file);
         Ok(Some(Self { _file: file }))
     }
 }
 
-/// The running akon that holds the lock for `state_path`.
-///
-/// The PID in the file can be that of a dead akon, and another program can have
-/// it now: a command that only looks at the lock also holds it for a moment. So
-/// a PID counts only with akon's name, or when the kernel says that it holds the
-/// lock, as for a copy of akon with another name.
-pub fn holder(state_path: &Path) -> Option<u64> {
-    let mut file = File::open(lock_path(state_path)).ok()?;
-    if try_lock(&file).ok()? {
-        return None;
-    }
-    let mut pid = String::new();
-    file.read_to_string(&mut pid).ok()?;
-    let pid = pid.trim().parse().ok()?;
-    let inode = file.metadata().ok()?.ino();
-    let holds = || {
-        std::fs::read_to_string("/proc/locks").is_ok_and(|locks| holds_flock(&locks, pid, inode))
-    };
-    (is_akon(pid) || holds()).then_some(pid)
+fn record_pid(file: &mut File) -> io::Result<()> {
+    file.set_len(0)?;
+    file.rewind()?;
+    write!(file, "{}", std::process::id())
 }
 
-/// Whether `/proc/locks` lists an flock of process `pid` on file `inode`. A line
-/// reads `1: FLOCK  ADVISORY  WRITE 4321 00:2d:77 0 EOF`. The device is left
-/// out, because btrfs shows another one there than in the file's metadata.
-fn holds_flock(locks: &str, pid: u64, inode: u64) -> bool {
-    locks.lines().any(
-        |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
-            [_, "FLOCK", _, "WRITE", holder, file, ..] => {
-                holder.parse() == Ok(pid)
-                    && file.rsplit(':').next().map(str::parse) == Some(Ok(inode))
+/// The running akon that holds the lock for `state_path`.
+///
+/// The kernel says who holds it. The PID in the file can be that of a dead akon,
+/// and another program can have it now. So it counts only when the kernel names
+/// the same process, or when that process has akon's name.
+pub fn holder(state_path: &Path) -> Option<u64> {
+    let mut file = File::open(lock_path(state_path)).ok()?;
+    // Shared, so that two commands that look at once do not see each other.
+    if try_lock(&file, libc::LOCK_SH).ok()? {
+        return None;
+    }
+    let mut recorded = String::new();
+    file.read_to_string(&mut recorded).ok()?;
+    let recorded: Option<u64> = recorded.trim().parse().ok();
+    let inode = file.metadata().ok()?.ino();
+    let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
+    let holder =
+        exclusive_holders(&locks, inode).find(|pid| recorded == Some(*pid) || is_akon(*pid));
+    holder.or(recorded.filter(|pid| is_akon(*pid)))
+}
+
+/// The processes that `/proc/locks` lists with an exclusive flock on a file with
+/// this `inode`. A line reads `1: FLOCK  ADVISORY  WRITE 4321 00:2d:77 0 EOF`.
+/// Files on two devices can have the same inode number, so the caller checks the
+/// process too. The device is no help: btrfs shows another one there than in the
+/// file's metadata.
+fn exclusive_holders(locks: &str, inode: u64) -> impl Iterator<Item = u64> + '_ {
+    locks.lines().filter_map(
+        move |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+            [_, "FLOCK", _, "WRITE", pid, file, ..]
+                if file.rsplit(':').next().map(str::parse) == Some(Ok(inode)) =>
+            {
+                pid.parse().ok()
             }
-            _ => false,
+            _ => None,
         },
     )
 }
@@ -88,21 +96,32 @@ fn lock_path(state_path: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// Open the lock file, and create it when there is none. A file that belongs to
+/// another user, as after `sudo akon`, can still be locked if akon may read it.
+/// Linux can refuse to open such a file in `/tmp` with `O_CREAT`, so akon first
+/// tries without.
 fn open(state_path: &Path) -> io::Result<File> {
     let path = lock_path(state_path);
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
+    let existing = |write| OpenOptions::new().read(true).write(write).open(&path);
+    existing(true)
+        .or_else(|e| match e.kind() {
+            io::ErrorKind::NotFound => OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path),
+            io::ErrorKind::PermissionDenied => existing(false),
+            _ => Err(e),
+        })
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }
 
-/// Lock `file` if nobody else has. The lock ends when the file closes.
-fn try_lock(file: &File) -> io::Result<bool> {
+/// Take a lock of this `kind` on `file` if no other lock is in its way. The lock
+/// ends when the file closes.
+fn try_lock(file: &File, kind: libc::c_int) -> io::Result<bool> {
     // SAFETY: flock(2) on an open file descriptor that `file` owns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), kind | libc::LOCK_NB) } == 0 {
         return Ok(true);
     }
     match io::Error::last_os_error() {
@@ -178,7 +197,7 @@ mod tests {
         std::fs::write(lock_path(&path), program.id().to_string()).unwrap();
         // Another command looks at the lock at the same moment.
         let looking = open(&path).unwrap();
-        assert!(try_lock(&looking).unwrap());
+        assert!(try_lock(&looking, libc::LOCK_EX).unwrap());
 
         let found = holder(&path);
 
@@ -188,15 +207,61 @@ mod tests {
     }
 
     #[test]
-    fn only_a_held_flock_on_the_same_file_counts() {
+    fn two_commands_that_look_at_once_do_not_see_each_other() {
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(&dir);
+        // A shell with akon's name that waits for input.
+        let akon = dir.path().join("akon");
+        std::fs::copy("/bin/sh", &akon).unwrap();
+        let mut other = Command::new(&akon)
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = u64::from(other.id());
+        std::fs::write(lock_path(&path), pid.to_string()).unwrap();
+        let looking = open(&path).unwrap();
+        assert!(try_lock(&looking, libc::LOCK_SH).unwrap());
+
+        let counts = is_akon(pid);
+        let found = holder(&path);
+
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert!(counts, "the shell passes for an akon");
+        assert_eq!(found, None);
+    }
+
+    #[tokio::test]
+    async fn a_lock_file_that_akon_can_only_read_still_works() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = state_path(&dir);
+        std::fs::write(lock_path(&path), "1").unwrap();
+        let read_only = std::fs::Permissions::from_mode(0o444);
+        std::fs::set_permissions(lock_path(&path), read_only).unwrap();
+
+        let first = SupervisorLock::acquire(&path, Duration::ZERO)
+            .await
+            .unwrap();
+        let second = SupervisorLock::acquire(&path, Duration::ZERO)
+            .await
+            .unwrap();
+
+        assert!(first.is_some());
+        assert!(second.is_none());
+    }
+
+    #[test]
+    fn only_an_exclusive_flock_on_the_same_file_counts() {
         let locks = "1: FLOCK  ADVISORY  WRITE 4321 00:2d:77 0 EOF\n\
                      1: -> FLOCK  ADVISORY  WRITE 5000 00:2d:77 0 EOF\n\
-                     2: POSIX  ADVISORY  WRITE 6000 00:2d:77 0 EOF\n";
-        assert!(holds_flock(locks, 4321, 77));
-        assert!(!holds_flock(locks, 4321, 78));
-        assert!(!holds_flock(locks, 5000, 77), "it waits for the lock");
-        assert!(!holds_flock(locks, 6000, 77), "another kind of lock");
-        assert!(!holds_flock("", 4321, 77));
+                     2: POSIX  ADVISORY  WRITE 6000 00:2d:77 0 EOF\n\
+                     3: FLOCK  ADVISORY  READ 7000 00:2d:77 0 EOF\n\
+                     4: FLOCK  ADVISORY  WRITE 8000 00:2d:78 0 EOF\n";
+        assert_eq!(exclusive_holders(locks, 77).collect::<Vec<_>>(), [4321]);
+        assert_eq!(exclusive_holders("", 77).count(), 0);
     }
 
     #[tokio::test]

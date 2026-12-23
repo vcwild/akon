@@ -146,7 +146,7 @@ async fn run_vpn_on_native(
         secrets = read_login_secrets(&config.username) => secrets?,
     };
     let Some((mut backend, mut events)) =
-        native_connect_once(config, state_path, &secrets, &mut stop, Duration::ZERO).await?
+        native_connect_once(config, state_path, &secrets, &mut stop, Login::First).await?
     else {
         return Err(stopped_while_connecting());
     };
@@ -211,6 +211,37 @@ fn clean_up_after_crash(state_path: &std::path::Path) {
 /// How long a new supervisor waits for one that is on its way out.
 #[cfg(target_os = "linux")]
 const LOCK_PATIENCE: Duration = Duration::from_secs(2);
+
+/// How long `vpn on` watches an akon that has no session. After a Ctrl-C during
+/// its login, that akon needs up to 4 s to log out.
+#[cfg(target_os = "linux")]
+const LEAVE_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Another akon that keeps the lock.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum OtherAkon {
+    Connecting(u64),
+    Connected,
+}
+
+/// What the akon that holds the lock does. Returns `None` when there is none, or
+/// when it ends within `patience`.
+#[cfg(target_os = "linux")]
+async fn other_akon(state_path: &std::path::Path, patience: Duration) -> Option<OtherAkon> {
+    let deadline = tokio::time::Instant::now() + patience;
+    loop {
+        let pid = lock::holder(state_path)?;
+        let state = read_recorded_state(state_path).ok().flatten();
+        if state.and_then(|state| state.get("pid")?.as_u64()) == Some(pid) {
+            return Some(OtherAkon::Connected);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Some(OtherAkon::Connecting(pid));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
 
 /// Become the only supervisor on this host, until the lock is dropped.
 #[cfg(target_os = "linux")]
@@ -398,6 +429,27 @@ async fn read_login_secrets(username: &str) -> Result<LoginSecrets, AkonError> {
     }
 }
 
+/// Which login this is.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Login {
+    /// The one of `vpn on`. The user waits, and so may a parent process.
+    First,
+    /// A later one, by recovery.
+    Recovery,
+}
+
+#[cfg(target_os = "linux")]
+impl Login {
+    /// How long to try to reach the server.
+    fn patience(self) -> Duration {
+        match self {
+            Self::First => Duration::ZERO,
+            Self::Recovery => REACH_PATIENCE,
+        }
+    }
+}
+
 /// Connect the native backend once and drive it to `Connected`, persisting state.
 /// Every login uses a fresh OTP from `secrets`. Returns `None` when a stop comes
 /// first, once the half-made session is undone.
@@ -407,7 +459,7 @@ async fn native_connect_once(
     state_path: &std::path::Path,
     secrets: &LoginSecrets,
     stop: &mut StopSignal,
-    patience: Duration,
+    login: Login,
 ) -> Result<
     Option<(
         akon_core::vpn::f5::NativeF5Backend,
@@ -433,7 +485,7 @@ async fn native_connect_once(
 
     let reached = tokio::select! {
         _ = stop.recv() => return Ok(None),
-        reached = reach(|| NativeF5Backend::connect_from_config(config), patience) => reached,
+        reached = reach(|| NativeF5Backend::connect_from_config(config), login.patience()) => reached,
     };
     let mut backend = reached.map_err(|e| {
         error!("native F5 connect failed: {e}");
@@ -484,15 +536,17 @@ async fn native_connect_once(
                     &crate::cli::background::vpn_log_path(),
                 ));
 
-                crate::cli::background::leave_terminal();
-                // Signal the parent (if we are running as a background child)
-                // so it can print the summary and return the terminal.
-                crate::cli::background::signal_ready(
-                    crate::cli::background::BackgroundReady::Connected {
-                        ip: ip.to_string(),
-                        device: device.clone(),
-                    },
-                );
+                if login == Login::First {
+                    crate::cli::background::leave_terminal();
+                    // Signal the parent (if we are running as a background child)
+                    // so it can print the summary and return the terminal.
+                    crate::cli::background::signal_ready(
+                        crate::cli::background::BackgroundReady::Connected {
+                            ip: ip.to_string(),
+                            device: device.clone(),
+                        },
+                    );
+                }
 
                 // Print only when running in the foreground (parent's stdout is
                 // the log file when we are the background child).
@@ -517,11 +571,13 @@ async fn native_connect_once(
             LifecycleEvent::Failed { kind, detail } => {
                 error!("native F5 connection failed: {:?}: {}", kind, detail);
                 // Signal the parent so it can report the failure.
-                crate::cli::background::signal_ready(
-                    crate::cli::background::BackgroundReady::Failed {
-                        message: detail.clone(),
-                    },
-                );
+                if login == Login::First {
+                    crate::cli::background::signal_ready(
+                        crate::cli::background::BackgroundReady::Failed {
+                            message: detail.clone(),
+                        },
+                    );
+                }
                 eprintln!(
                     "{} {}",
                     "[ERROR]".bright_red().bold(),
@@ -903,7 +959,7 @@ impl Supervisor<'_> {
             self.state_path,
             self.secrets,
             self.stop,
-            REACH_PATIENCE,
+            Login::Recovery,
         );
         match beating(&mut self.record, &mut self.beat, login).await {
             Ok(None) => Ok(Attempt::Stopped),
@@ -1141,16 +1197,30 @@ pub async fn run_vpn_on(force: bool, foreground: bool) -> Result<(), AkonError> 
 
     // An akon that is still connecting has no state file yet.
     #[cfg(target_os = "linux")]
-    if let Some(pid) = lock::holder(&state_path) {
-        if !force {
-            println!(
-                "{} {}",
-                "[WAIT]".bright_yellow(),
-                format!("akon (PID {pid}) is already connecting").bright_yellow()
-            );
-            return Ok(());
+    match force {
+        true if lock::holder(&state_path).is_some() => {
+            let _ = run_vpn_off().await;
         }
-        let _ = run_vpn_off().await;
+        true => {}
+        false => match other_akon(&state_path, LEAVE_PATIENCE).await {
+            Some(OtherAkon::Connecting(pid)) => {
+                println!(
+                    "{} {}",
+                    "[WAIT]".bright_yellow(),
+                    format!("akon (PID {pid}) is already connecting").bright_yellow()
+                );
+                return Ok(());
+            }
+            Some(OtherAkon::Connected) => {
+                println!(
+                    "{} {}",
+                    "[OK]".bright_green().bold(),
+                    "VPN is already connected".bright_green()
+                );
+                return Ok(());
+            }
+            None => {}
+        },
     }
 
     // Load configuration and connect via the native backend.
@@ -1941,6 +2011,42 @@ mod status_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod session_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn vpn_on_waits_for_an_akon_that_is_leaving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let leaving = SupervisorLock::acquire(&path, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(leaving.is_some());
+
+        let (other, ()) = tokio::join!(other_akon(&path, Duration::from_secs(5)), async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(leaving);
+        });
+
+        assert_eq!(other, None);
+    }
+
+    #[tokio::test]
+    async fn vpn_on_leaves_an_akon_alone_that_keeps_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let _lock = SupervisorLock::acquire(&path, Duration::ZERO)
+            .await
+            .unwrap();
+        let own = u64::from(std::process::id());
+        // Left over from an akon that died.
+        fs::write(&path, r#"{"pid":1}"#).unwrap();
+
+        let connecting = other_akon(&path, Duration::from_millis(150)).await;
+        fs::write(&path, format!(r#"{{"pid":{own}}}"#)).unwrap();
+        let connected = other_akon(&path, Duration::from_millis(150)).await;
+
+        assert_eq!(connecting, Some(OtherAkon::Connecting(own)));
+        assert_eq!(connected, Some(OtherAkon::Connected));
+    }
 
     #[test]
     fn a_reused_pid_is_never_stopped() {
