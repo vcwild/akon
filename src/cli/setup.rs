@@ -2,6 +2,7 @@
 //!
 //! Interactive command for first-time VPN configuration with secure credential storage.
 
+use crate::cli::hidden_input;
 use akon_core::{
     auth::keyring,
     config::{toml_config, VpnConfig},
@@ -9,7 +10,9 @@ use akon_core::{
     types::{OtpSecret, Pin},
 };
 use colored::Colorize;
-use std::io::{self, Write};
+use nix::sys::signal::{raise, Signal};
+use std::io::{self, IsTerminal, Write};
+use std::os::fd::AsFd;
 
 /// Run the setup command
 pub fn run_setup() -> Result<(), AkonError> {
@@ -294,10 +297,36 @@ fn prompt_optional(prompt: &str, default: &str) -> Result<String, AkonError> {
     }
 }
 
-/// Prompt for a password (hidden input)
+/// Prompt for a secret. A terminal does not show it. Input from a pipe is read
+/// as for any other prompt.
 fn prompt_password(prompt: &str) -> Result<String, AkonError> {
-    let prompt_text = format!("{}: ", prompt);
-    prompt_input(&prompt_text)
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        return prompt_input(&format!("{prompt}: "));
+    }
+    loop {
+        print!("{prompt} (hidden): ");
+        io::stdout().flush().map_err(AkonError::Io)?;
+
+        match hidden_input::read_line(stdin.as_fd(), &mut stdin.lock()) {
+            Ok(input) => return Ok(input.trim_end().to_string()),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => println!(
+                "{} {}",
+                "[ERROR]".bright_red().bold(),
+                "The input is not plain text. Please try again."
+                    .bright_red()
+                    .bold()
+            ),
+            Err(e) => {
+                println!();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    // The terminal is as before, so Ctrl-C can end akon as usual.
+                    let _ = raise(Signal::SIGINT);
+                }
+                return Err(AkonError::Io(e));
+            }
+        }
+    }
 }
 
 /// Prompt for yes/no with default

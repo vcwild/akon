@@ -21,6 +21,13 @@ Scenarios:
   two_on     a second `akon vpn on` starts while the first still connects.
   off_early  `akon vpn off` runs while `akon vpn on` still connects.
   crash      akon is killed, then `akon vpn on` and `akon vpn off` run.
+  crash_off  akon is killed, then only `akon vpn off` runs.
+  stuck_off  akon hangs, so `akon vpn off` has to kill it.
+  stuck_lost akon hangs, and its state file is damaged.
+  pipe       a pipe that nobody writes to replaces the state file.
+  hidden     another user's file replaces the state file of a running akon.
+  forged     `akon vpn off` gets a state file that akon did not write.
+  foreign    another user's file is at the path of the state file.
   hangup     the terminal closes as soon as `akon vpn on` returns.
 
 The last line of output is one JSON object with the measurements.
@@ -48,6 +55,8 @@ POLL_SECS = 6
 # Any address the full tunnel routes into the tun. The test server echoes it.
 ECHO_TARGET = ("203.0.113.7", 7777)
 PING_EVERY = 0.1
+# The supervisor writes its heartbeat to the state file this often.
+HEARTBEAT_SECS = 10
 
 
 def run(*args, ns=None, stdin=None):
@@ -286,9 +295,14 @@ def unblock_server(ns):
     run("nft", "delete", "table", "inet", "fault", ns=ns)
 
 
+def link_indexes():
+    """Each interface's index by its name. /sys shows the host's interfaces."""
+    return {link["ifname"]: link["ifindex"]
+            for link in json.loads(run("ip", "-j", "link", "show"))}
+
+
 def tun_count():
-    return sum(link["ifname"].startswith("tun")
-               for link in json.loads(run("ip", "-j", "link", "show")))
+    return sum(name.startswith("tun") for name in link_indexes())
 
 
 def scenario_two_on(args, work, cert, server_ns):
@@ -382,6 +396,137 @@ def scenario_crash(args, work, cert, server_ns):
         stop(akon)
 
 
+def scenario_crash_off(args, work, cert, server_ns):
+    """`vpn off` undoes what a killed akon left on the host."""
+    rp_filter("1")
+    before = host_state()
+    akon, _ = start_akon(args.akon, work, cert)
+    wait_for("a tunnel", tun_state, 20)
+    akon.kill()
+    akon.wait()
+    left_behind = host_state()
+    off = akon_once(args, akon_env(work, cert), "off")
+    return {"before": before, "left_behind": left_behind, "after": host_state(), "off": off}
+
+
+def scenario_stuck_off(args, work, cert, server_ns):
+    """Nothing is left when `vpn off` returns, though akon undid nothing itself."""
+    rp_filter("1")
+    before = host_state()
+    akon, _ = start_akon(args.akon, work, cert)
+    wait_for("a tunnel", tun_state, 20)
+    akon.send_signal(signal.SIGSTOP)
+    off = akon_once(args, akon_env(work, cert), "off")
+    after = host_state()
+    return {"before": before, "after": after, "off": off, "akon_exit": akon.wait(5)}
+
+
+def scenario_stuck_lost(args, work, cert, server_ns):
+    """Without a plan nobody can undo the changes, so `vpn off` must say so."""
+    akon, _ = start_akon(args.akon, work, cert)
+    wait_for("a tunnel", tun_state, 20)
+    path = akon_env(work, cert)["AKON_STATE_FILE"]
+    wait_for("the state file", lambda: os.path.exists(path), 5)
+    akon.send_signal(signal.SIGSTOP)
+    with open(path, "w") as f:
+        f.write("not JSON")
+    return {"off": akon_once(args, akon_env(work, cert), "off"), "akon_exit": akon.wait(5)}
+
+
+def scenario_pipe(args, work, cert, server_ns):
+    """akon lives on without its state file, and `vpn off` still stops it."""
+    before = host_state()
+    akon, lines = start_akon(args.akon, work, cert)
+    wait_for("a tunnel", tun_state, 20)
+    path = akon_env(work, cert)["AKON_STATE_FILE"]
+    wait_for("the state file", lambda: os.path.exists(path), 5)
+    os.mkfifo(path + ".pipe")
+    os.replace(path + ".pipe", path)
+    time.sleep(HEARTBEAT_SECS + 2)
+    asked_at = time.monotonic()
+    off = akon_once(args, akon_env(work, cert), "off")
+    return {"off_ms": round((time.monotonic() - asked_at) * 1000), "off": off,
+            "before": before, "after": host_state(), "akon_exit": akon.wait(5),
+            "log": lines.since(0)[-8:]}
+
+
+def akon_once(args, env, command):
+    done = subprocess.run([args.akon, "vpn", command], env=env, capture_output=True, text=True)
+    return {"exit": done.returncode, "said": (done.stdout + done.stderr).splitlines()}
+
+
+def other_programs_network():
+    """What a forged plan goes after: settings, a route and a VPN of others."""
+    def sysctl(key):
+        with open(f"/proc/sys/net/ipv4/{key}") as f:
+            return f.read().strip()
+    return {
+        "ip_unprivileged_port_start": sysctl("ip_unprivileged_port_start"),
+        "route_localnet": sysctl("conf/all/route_localnet"),
+        "wg0": "wg0" in link_indexes(),
+        "route": run("ip", "-4", "route", "show", "10.0.0.0/8").strip(),
+    }
+
+
+def scenario_forged(args, work, cert, server_ns):
+    """akon lends its capability to nobody, whatever the state file says."""
+    run("ip", "link", "add", "wg0", "type", "veth", "peer", "name", "wg1")
+    run("ip", "route", "add", "10.0.0.0/8", "via", GATEWAY)
+    before = other_programs_network()
+    env = akon_env(work, cert)
+    with open(env["AKON_STATE_FILE"], "w") as f:
+        json.dump({"teardown_plan": {
+            "device": "wg0",
+            "ifindex": link_indexes()["wg0"],
+            "extra_routes": ["10.0.0.0/8"],
+            "rp_filter_restore": [
+                ["net.ipv4.ip_unprivileged_port_start", "0"],
+                ["net.ipv4.conf.all.route_localnet", "1"],
+            ],
+        }}, f)
+    off = akon_once(args, env, "off")
+    return {"before": before, "after": other_programs_network(), "off": off,
+            "state_file_left": os.path.exists(env["AKON_STATE_FILE"])}
+
+
+def mount_foreign_file(path):
+    """Put a file of a user that this namespace does not know at `path`, as a
+    read-only mount, so that nothing here can change it. Returns the owner."""
+    run("mount", "--bind", "/etc/passwd", path)
+    run("mount", "-o", "remount,bind,ro", path)
+    return os.stat(path).st_uid
+
+
+def scenario_hidden(args, work, cert, server_ns):
+    """The commands name the running akon, and `vpn off` still stops it."""
+    before = host_state()
+    akon, _ = start_akon(args.akon, work, cert)
+    wait_for("a tunnel", tun_state, 20)
+    env = akon_env(work, cert)
+    path = env["AKON_STATE_FILE"]
+    wait_for("the state file", lambda: os.path.exists(path), 5)
+    if mount_foreign_file(path) == 0:
+        stop(akon)
+        return {"skipped": "run this as a normal user"}
+    return {"pid": akon.pid, "status": akon_once(args, env, "status"),
+            "on": akon_once(args, env, "on"), "off": akon_once(args, env, "off"),
+            "before": before, "after": host_state(), "akon_exit": akon.wait(5)}
+
+
+def scenario_foreign(args, work, cert, server_ns):
+    """A file of another user is there before akon starts."""
+    env = akon_env(work, cert)
+    path = env["AKON_STATE_FILE"]
+    with open(path, "w"):
+        pass
+    owner = mount_foreign_file(path)
+    if owner == 0:
+        return {"skipped": "run this as a normal user"}
+    return {"owner": owner, "status": akon_once(args, env, "status"),
+            "off": akon_once(args, env, "off"), "on": akon_once(args, env, "on"),
+            "tunnels": tun_count()}
+
+
 def scenario_hangup(args, work, cert, server_ns):
     """`terminal -e "akon vpn on"`: akon's parent leads the terminal's session,
     so its exit hangs up every process left in that session."""
@@ -425,6 +570,13 @@ COMMANDS = {
     "two_on": scenario_two_on,
     "off_early": scenario_off_early,
     "crash": scenario_crash,
+    "crash_off": scenario_crash_off,
+    "stuck_off": scenario_stuck_off,
+    "stuck_lost": scenario_stuck_lost,
+    "pipe": scenario_pipe,
+    "hidden": scenario_hidden,
+    "forged": scenario_forged,
+    "foreign": scenario_foreign,
     "hangup": scenario_hangup,
 }
 BUSY = {"blackhole": scenario_blackhole, "pin": scenario_pin, "roam": scenario_roam}

@@ -3,6 +3,43 @@
 All notable changes to akon are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [3.0.2] — 2026-12-23
+
+This release fixes a local privilege escalation. Install it on every host that has
+akon 2.0.0 to 3.0.1, first of all on hosts with more than one user.
+
+### Security
+
+- **A forged state file no longer makes akon change the host.** After a crash,
+  akon undoes the changes that `/tmp/akon_vpn_state.json` lists. Versions 2.0.0 to
+  3.0.1 did not check that list. A local user could write one and make akon change
+  network settings, routes and interfaces that need `CAP_NET_ADMIN`. If an
+  administrator ran akon with `sudo`, akon made these changes as root, and that can
+  give the local user full control of the host. akon now undoes only the changes that
+  it makes itself.
+- **akon ignores the state file of another user.** `akon vpn on` stops and names the
+  file and its owner. `akon vpn off`, `akon vpn status` and `akon setup` show a warning
+  and go on without the file. When a running akon is behind that file, `akon vpn on` and
+  `akon vpn status` stop and name that akon. Before, a file that another user created
+  during the login could also stop or crash the running akon.
+- **`akon setup` hides the TOTP secret and the PIN while you type.** Earlier versions
+  show both on the screen.
+
+### Changed
+
+- `akon vpn off` after a crash no longer deletes the tunnel interface. The kernel
+  already deletes it when akon exits.
+- `Cargo.lock` lists 173 packages instead of 345, because akon no longer names crates
+  that it does not use. The other packages keep their versions.
+- `akon vpn off` stops a running akon whose state file is damaged. If that akon also
+  hangs, the command says that host changes can remain.
+- `akon vpn off` no longer reports success when another akon still controls the host's
+  network. It also undoes a session that akon recorded just before it hung.
+- `akon vpn off` reports an error when the running akon belongs to another user.
+  Before, it waited 17 s and then reported success.
+- On a host with several users, `akon vpn status` shows only your own session, or one
+  that root started.
+
 ## [3.0.1] — 2026-12-23
 
 This release removes session cookies from the debug log. Install it if you use

@@ -11,13 +11,21 @@
 //!   3. loosens `rp_filter` on the tun and on `all` (sysctl).
 //!   4. points the host resolver (systemd-resolved/resolvconf) at the VPN DNS.
 //!
-//! To guarantee a production host can always recover its connectivity, every one
-//! of these must be undone by `akon vpn off` — **even if the `vpn on` process was
-//! SIGKILL'd / OOM-killed** and its in-memory cleanup never ran. We therefore
-//! persist a [`HostTeardownPlan`] to the state file at connect time and replay it
-//! here. [`teardown_host`] is fully **idempotent** and **best-effort**: it is safe
-//! to run when nothing is present, and a failure on one step never aborts the
-//! others, so partial leaks are always cleaned on the next `off`/`reset`.
+//! To guarantee a production host can always recover its connectivity, nothing of
+//! this may stay after `akon vpn off` — **even if the `vpn on` process was
+//! SIGKILL'd / OOM-killed** and its in-memory cleanup never ran. The kernel then
+//! removes the tun with its routes and its `rp_filter`. The pin route, the
+//! `rp_filter` of `all` and the DNS outlive the process. We therefore persist a
+//! [`HostTeardownPlan`] to the state file at connect time, and
+//! [`replay_recorded_plan`] undoes these three. [`teardown_host`] undoes the whole
+//! plan of a process that still runs. Both are fully **idempotent** and
+//! **best-effort**: it is safe to run when nothing is present, and a failure on
+//! one step never aborts the others, so partial leaks are always cleaned on the
+//! next `off`/`reset`.
+//!
+//! A plan from the state file is untrusted input. akon holds `CAP_NET_ADMIN`, and
+//! any local user can start it with a state file of their own. So a replay does
+//! only what akon itself needs undone, whatever the file says (ADR 0006).
 
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +62,68 @@ impl HostTeardownPlan {
     /// Whether the interface that has the tun's name now, with index `current`,
     /// belongs to another program.
     fn device_is_foreign(&self, current: Option<u32>) -> bool {
-        matches!((self.ifindex, current), (Some(ours), Some(current)) if ours != current)
+        current.is_some() && current != self.ifindex
+    }
+
+    /// The part of a recorded plan that akon may replay for any caller, and one
+    /// line for each entry that no akon ever records. `current` is the index of
+    /// the interface that has the tun's name now.
+    ///
+    /// akon also records the tun and its `rp_filter`. They need no replay, because
+    /// the kernel deletes the tun when its akon exits. The DNS needs none when
+    /// another program has the tun's name by now. All three are left out without a
+    /// line.
+    #[cfg(target_os = "linux")]
+    fn replayable(&self, current: Option<u32>) -> (Self, Vec<String>) {
+        let mut refused = Vec::new();
+        let mut keep = |allowed: bool, entry: String| {
+            if !allowed {
+                refused.push(format!("ignored {entry}: akon never records this"));
+            }
+            allowed
+        };
+
+        let extra_routes = self
+            .extra_routes
+            .iter()
+            .filter(|dest| {
+                let one_host = matches!(parse_cidr(dest), Some((_, 32)));
+                keep(one_host, format!("route {dest:?}"))
+            })
+            .cloned()
+            .collect();
+        let rp_filter_restore = self
+            .rp_filter_restore
+            .iter()
+            .filter(|(key, _)| !is_rp_filter_of_a_tun(key))
+            .filter(|(key, value)| {
+                let known = key == RP_FILTER_ALL && matches!(value.as_str(), "0" | "1" | "2");
+                keep(known, format!("sysctl {key:?} = {value:?}"))
+            })
+            .cloned()
+            .collect();
+        let dns_iface = self
+            .dns_iface
+            .as_ref()
+            .filter(|iface| {
+                let own = is_tun_name(iface) && self.device.as_ref() == Some(iface);
+                keep(own, format!("DNS interface {iface:?}"))
+            })
+            .filter(|_| !self.device_is_foreign(current))
+            .cloned();
+        if let Some(name) = &self.device {
+            keep(is_tun_name(name), format!("device {name:?}"));
+        }
+
+        let plan = Self {
+            // The caller can know the right index, so the index proves nothing.
+            device: None,
+            ifindex: None,
+            extra_routes,
+            rp_filter_restore,
+            dns_iface,
+        };
+        (plan, refused)
     }
 
     /// True if the plan records no mutations (nothing to undo).
@@ -75,7 +144,43 @@ pub struct TeardownReport {
     pub warnings: Vec<String>,
 }
 
-/// Reconcile the host back to its pre-VPN state from a persisted plan.
+/// The one host-wide sysctl that akon changes.
+#[cfg(target_os = "linux")]
+const RP_FILTER_ALL: &str = "net.ipv4.conf.all.rp_filter";
+
+/// Whether `name` is one that the kernel gives to akon's tun, such as `tun0`.
+#[cfg(target_os = "linux")]
+fn is_tun_name(name: &str) -> bool {
+    name.strip_prefix("tun").is_some_and(|number| {
+        (1..=9).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_rp_filter_of_a_tun(key: &str) -> bool {
+    key.strip_prefix("net.ipv4.conf.")
+        .and_then(|rest| rest.strip_suffix(".rp_filter"))
+        .is_some_and(is_tun_name)
+}
+
+/// Undo what an akon that has exited left on the host, from the plan in the state
+/// file. Anybody can write such a plan, so this does only what akon needs undone:
+/// it removes host routes, restores the host-wide `rp_filter` and reverts the
+/// tun's DNS. It reports each entry that no akon records as a warning.
+#[cfg(target_os = "linux")]
+pub fn replay_recorded_plan(plan: &HostTeardownPlan) -> TeardownReport {
+    let current = plan
+        .device
+        .as_deref()
+        .and_then(|device| crate::vpn::f5::netlink::if_nametoindex(device).ok());
+    let (plan, refused) = plan.replayable(current);
+    let mut report = teardown_host(&plan);
+    report.warnings.extend(refused);
+    report
+}
+
+/// Reconcile the host back to its pre-VPN state from this process's own plan. Use
+/// [`replay_recorded_plan`] for a plan from the state file.
 ///
 /// Order matters: revert DNS and remove the explicit (non-device-bound) routes
 /// and restore sysctls FIRST, then delete the interface (which reaps the
@@ -190,9 +295,10 @@ fn parse_cidr(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
     (prefix <= 32).then_some((ip, prefix))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn empty_plan_is_empty() {
@@ -219,7 +325,143 @@ mod tests {
         assert!(plan(Some(7)).device_is_foreign(Some(9)));
         assert!(!plan(Some(7)).device_is_foreign(Some(7)));
         assert!(!plan(Some(7)).device_is_foreign(None), "it is gone");
-        assert!(!plan(None).device_is_foreign(Some(9)), "a plan from akon 2");
+        assert!(plan(None).device_is_foreign(Some(9)), "a plan from akon 2");
+    }
+
+    /// What akon records for a full tunnel.
+    fn recorded() -> HostTeardownPlan {
+        HostTeardownPlan {
+            device: Some("tun0".into()),
+            ifindex: Some(7),
+            extra_routes: vec!["203.0.113.10/32".into()],
+            rp_filter_restore: vec![
+                ("net.ipv4.conf.tun0.rp_filter".into(), "0".into()),
+                (RP_FILTER_ALL.into(), "1".into()),
+            ],
+            dns_iface: Some("tun0".into()),
+        }
+    }
+
+    #[test]
+    fn a_replay_undoes_all_that_outlives_the_tun() {
+        let (plan, refused) = recorded().replayable(None);
+
+        assert_eq!(plan.extra_routes, ["203.0.113.10/32"]);
+        assert_eq!(
+            plan.rp_filter_restore,
+            [(RP_FILTER_ALL.to_string(), "1".to_string())]
+        );
+        assert_eq!(plan.dns_iface.as_deref(), Some("tun0"));
+        assert_eq!(refused, Vec::<String>::new(), "akon wrote this plan");
+    }
+
+    #[test]
+    fn a_replay_leaves_the_dns_of_another_vpn_alone() {
+        let dns = |ifindex, current| {
+            let plan = HostTeardownPlan {
+                ifindex,
+                ..recorded()
+            };
+            plan.replayable(current).0.dns_iface
+        };
+
+        assert_eq!(dns(Some(7), Some(9)), None);
+        assert_eq!(dns(None, Some(9)), None, "a plan from akon 2");
+        assert!(dns(None, None).is_some(), "resolvconf keeps old entries");
+        assert!(dns(Some(7), Some(7)).is_some(), "the tun is on its way out");
+
+        let other_name = HostTeardownPlan {
+            device: Some("tun5".into()),
+            ..recorded()
+        };
+        assert_eq!(other_name.replayable(None).0.dns_iface, None);
+    }
+
+    #[test]
+    fn a_forged_plan_has_nothing_to_replay() {
+        let forged = HostTeardownPlan {
+            device: Some("wg0".into()),
+            ifindex: None,
+            extra_routes: vec!["10.0.0.0/8".into(), "0.0.0.0/1".into(), "x".into()],
+            rp_filter_restore: [
+                ("kernel.core_pattern", "|/tmp/x"),
+                ("net.ipv4.ip_unprivileged_port_start", "0"),
+                ("net.ipv4.conf.all.route_localnet", "1"),
+                ("net.ipv4.conf.all.rp_filter", "3"),
+                ("net.ipv4.conf.all.rp_filter", "1\n"),
+                ("net.ipv4.conf.eth0.rp_filter", "0"),
+                ("net/ipv4/conf/all/rp_filter", "0"),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .to_vec(),
+            dns_iface: Some("--help".into()),
+        };
+
+        let (plan, refused) = forged.replayable(None);
+
+        assert!(plan.is_empty(), "{plan:?}");
+        let device_and_dns = 2;
+        assert_eq!(
+            refused.len(),
+            device_and_dns + forged.extra_routes.len() + forged.rp_filter_restore.len(),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_kernels_tun_names_count() {
+        for name in ["tun0", "tun12", "tun999999999"] {
+            assert!(is_tun_name(name), "{name}");
+        }
+        for name in [
+            "tun",
+            "tunnel0",
+            "tun0/../all",
+            "tun0.1",
+            "wg0",
+            "",
+            "tun１",
+        ] {
+            assert!(!is_tun_name(name), "{name}");
+        }
+    }
+
+    proptest! {
+        /// Whatever the state file says, a replay writes one sysctl, with a value
+        /// that it takes, and removes only host routes.
+        #[test]
+        fn no_plan_makes_a_replay_do_more(
+            device in prop::option::of("(tun[0-9]{1,3}|wg0|\\PC{0,8})"),
+            ifindex in prop::option::of(0u32..4),
+            current in prop::option::of(0u32..4),
+            extra_routes in prop::collection::vec(
+                "([0-9]{1,3}\\.){3}[0-9]{1,3}(/[0-9]{1,2})?|\\PC{0,12}", 0..4),
+            rp_filter_restore in prop::collection::vec(
+                ("(net|kernel)[./](ipv4[./]conf[./](all|tun0|eth0)[./])?(rp_filter|core_pattern)|\\PC{0,24}",
+                 "[0-3]|\\PC{0,4}"),
+                0..4),
+            dns_iface in prop::option::of("tun[0-9]{1,3}|\\PC{0,8}"),
+        ) {
+            let plan = HostTeardownPlan {
+                device, ifindex, extra_routes, rp_filter_restore, dns_iface,
+            };
+            let (plan, _) = plan.replayable(current);
+
+            prop_assert!(plan.device.is_none());
+            for dest in &plan.extra_routes {
+                prop_assert_eq!(parse_cidr(dest).map(|(_, prefix)| prefix), Some(32));
+            }
+            for (key, value) in &plan.rp_filter_restore {
+                prop_assert_eq!(
+                    sysctl_proc_path(key), "/proc/sys/net/ipv4/conf/all/rp_filter");
+                prop_assert!(["0", "1", "2"].contains(&value.as_str()));
+            }
+            if let Some(iface) = &plan.dns_iface {
+                prop_assert!(current.is_none() || current == ifindex);
+                prop_assert!(iface.starts_with("tun"));
+                prop_assert!(iface[3..].bytes().all(|b| b.is_ascii_digit()));
+            }
+        }
     }
 
     #[test]
@@ -272,7 +514,6 @@ mod tests {
     //     openconnect `cleanup_tests`: "cleanup when nothing running",
     //     idempotency, graceful handling of missing resources). ---
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn teardown_of_empty_plan_is_a_no_op() {
         // The "no active connection" case: nothing to reconcile, no actions,
@@ -288,7 +529,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn teardown_of_missing_resources_is_graceful_and_idempotent() {
         // A plan pointing at a device/route that does not exist must not panic
