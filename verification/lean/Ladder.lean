@@ -97,7 +97,10 @@ def refused (l : Ladder) : Ladder :=
 
 def needsLogin (l : Ladder) : Ladder := { l with rung := .login }
 
-def networkBack (l : Ladder) : Ladder := { l with resumeNow := true }
+def networkBack (l : Ladder) : Ladder :=
+  { l with
+    resumeNow := true
+    failures := if l.failures < maxFailures then 0 else l.failures }
 
 def hurry (l : Ladder) : Ladder :=
   { l with resumeNow := true, loginGap := loginGapMin }
@@ -216,11 +219,13 @@ def isNudge : Call → Bool
   | .networkBack | .hurry => true
   | _ => false
 
-/-- The failed attempts since the last success. -/
+/-- The failed attempts since the last success or the last network return. A
+return after a stop changes nothing. -/
 def failuresInARow (calls : List Call) : Nat :=
   calls.foldl (fun n c => match c with
     | .failed | .refused => n + 1
     | .succeeded => 0
+    | .networkBack => if n < 15 then 0 else n
     | _ => n) 0
 
 /-! ## Invariants -/
@@ -477,6 +482,8 @@ theorem good_step {s s' : Sys} {c : Call} (g : Good s) (h : s.step c = some s') 
   | networkBack =>
     cases h
     constructor <;> simp_all [Ladder.networkBack, afterNudge_told, afterNudge_busy]
+    · split <;> omega
+    · intro r hr; have := gb r hr; simp_all [maxFailures]
   | hurry =>
     cases h
     constructor <;>
@@ -512,11 +519,12 @@ theorem failures_match {t : Nat} {s : Sys} {cs : List Call}
   | succeeded => obtain ⟨-, rfl⟩ := step_succeeded h; simp [Ladder.succeeded]
   | refused => obtain ⟨-, rfl⟩ := step_refused h; simp [Ladder.refused, hp]
   | needsLogin => obtain ⟨-, rfl⟩ := step_needsLogin h; simp [Ladder.needsLogin, hp]
-  | networkBack => cases h; simp [Ladder.networkBack, hp]
+  | networkBack => cases h; simp [Ladder.networkBack, maxFailures, hp]
   | hurry => cases h; simp [Ladder.hurry, hp]
 
 /-- **Rule a.** `next` answers `stop` exactly when the last 15 or more results
-since the last success were failures. The time and the jitter do not matter. -/
+since the last success or network return were failures. The time and the jitter do
+not matter. -/
 theorem stops_exactly_after_15_failures {t : Nat} {s : Sys} {cs : List Call}
     (h : (init t).run cs = some s) (now : Nat) (j : Int) :
     (s.ladder.next now j).2 = .stop ↔ 15 ≤ failuresInARow cs := by
@@ -559,7 +567,11 @@ theorem a_stop_is_final {t : Nat} {s : Sys} {pre post : List Call}
   | succeeded => obtain ⟨⟨r, hr⟩, -⟩ := step_succeeded h; exact absurd hr (idle r)
   | refused => exact absurd (step_refused h).1 (idle _)
   | needsLogin => exact absurd (step_needsLogin h).1 (idle _)
-  | networkBack => cases h; exact ⟨hf, rfl⟩
+  | networkBack =>
+    cases h
+    refine ⟨?_, rfl⟩
+    have : ¬ s.ladder.failures < 15 := by omega
+    simp [Ladder.networkBack, maxFailures, this, hf]
   | hurry => cases h; exact ⟨hf, rfl⟩
 
 /-- 1 once recovery moved to logins. -/
@@ -572,16 +584,17 @@ def running : Phase → Nat
   | .busy _ => 1
   | _ => 0
 
-/-- Without a success, at most 16 attempts start. The limit is 16 and not 15,
-because a resume that needs a login is an attempt but not a failure. -/
+/-- Without a success or a network return, at most 16 attempts start. The limit
+is 16 and not 15, because a resume that needs a login is an attempt but not a
+failure. -/
 theorem at_most_16_attempts_without_success {t : Nat} {s : Sys} {pre mid : List Call}
-    (h : (init t).run (pre ++ mid) = some s) (noSuccess : ∀ c ∈ mid, c ≠ .succeeded) :
+    (h : (init t).run (pre ++ mid) = some s) (nothing : ∀ c ∈ mid, c ≠ .succeeded ∧ c ≠ .networkBack) :
     mid.countP isAttempt ≤ 16 := by
   obtain ⟨m, -, g, h₂⟩ := split_run h
   have key := run_induct
     (P := fun pre s => Good s ∧ pre.countP isAttempt ≤
       s.ladder.failures + onLogins s.ladder.rung + running s.phase)
-    (Q := fun c => c ≠ .succeeded) ?_ mid [] m s noSuccess ⟨g, by simp⟩ h₂
+    (Q := fun c => c ≠ .succeeded ∧ c ≠ .networkBack) ?_ mid [] m s nothing ⟨g, by simp⟩ h₂
   · obtain ⟨g, hn⟩ := key
     simp only [List.nil_append] at hn
     have := g.limit
@@ -609,7 +622,7 @@ theorem at_most_16_attempts_without_success {t : Nat} {s : Sys} {pre mid : List 
       obtain ⟨⟨r, hr⟩, rfl⟩ := step_failed h
       simp [Ladder.failed, isAttempt, running, hr] at hn ⊢
       omega
-    | succeeded => exact absurd rfl hc
+    | succeeded => exact absurd rfl hc.1
     | refused =>
       obtain ⟨hr, rfl⟩ := step_refused h
       simp [Ladder.refused, isAttempt, running, onLogins, hr, ← (g.busy _ hr).1] at hn ⊢
@@ -618,9 +631,7 @@ theorem at_most_16_attempts_without_success {t : Nat} {s : Sys} {pre mid : List 
       obtain ⟨hr, rfl⟩ := step_needsLogin h
       simp [Ladder.needsLogin, isAttempt, running, onLogins, hr, ← (g.busy _ hr).1] at hn ⊢
       omega
-    | networkBack =>
-      cases h
-      cases hp : s.phase <;> simp_all [Ladder.networkBack, isAttempt, afterNudge, running]
+    | networkBack => exact absurd rfl hc.2
     | hurry =>
       cases h
       cases hp : s.phase <;> simp_all [Ladder.hurry, isAttempt, afterNudge, running]

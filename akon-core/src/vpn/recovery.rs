@@ -172,10 +172,15 @@ impl Ladder {
         self.rung = Rung::Login;
     }
 
-    /// The physical network came back: the next resume may go at once. The
-    /// gaps between logins stay, since they spare the login server.
+    /// The physical network came back: the next resume may go at once, and the
+    /// failure count starts again. On a network that comes and goes, each return
+    /// costs an attempt, so akon would stop within minutes. The gaps between
+    /// logins stay, since they spare the login server. A stop stays a stop.
     pub fn network_back(&mut self) {
         self.resume_now = true;
+        if self.failures < MAX_FAILURES {
+            self.failures = 0;
+        }
     }
 
     /// The host slept for `slept`, which [`Instant`] does not count. The gaps are
@@ -233,6 +238,22 @@ mod tests {
         }
 
         assert_eq!(gaps, [1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    #[test]
+    fn a_network_return_starts_the_failure_count_again() {
+        let mut ladder = Ladder::new(Instant::now());
+        for _ in 1..MAX_FAILURES {
+            ladder.failed();
+        }
+        ladder.network_back();
+        assert_eq!(ladder.failures(), 0);
+
+        for _ in 0..MAX_FAILURES {
+            ladder.failed();
+        }
+        ladder.network_back();
+        assert_eq!(ladder.next(Instant::now(), 0.0), Step::Stop);
     }
 
     #[test]
