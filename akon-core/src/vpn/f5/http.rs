@@ -174,7 +174,7 @@ pub async fn send_request<T: Transport + ?Sized>(
         debug_log!(
             "[f5-http] >>> {} {} (host {}){}",
             request.method,
-            request.path,
+            hide_query(request.path),
             request.host,
             if request.body.is_some() {
                 " [+body]"
@@ -203,18 +203,63 @@ pub async fn send_request<T: Transport + ?Sized>(
                     }
                 );
                 for (k, v) in &r.headers {
-                    if matches!(
-                        k.as_str(),
-                        "location" | "connection" | "content-length" | "set-cookie"
-                    ) {
-                        debug_log!("[f5-http]     {k}: {v}");
-                    }
+                    let shown = match k.as_str() {
+                        "connection" | "content-length" => v.clone(),
+                        "location" => hide_query(v),
+                        "set-cookie" => hide_cookie(v),
+                        _ => continue,
+                    };
+                    debug_log!("[f5-http]     {k}: {shown}");
                 }
             }
             Err(e) => debug_log!("[f5-http] <<< ERROR {e}"),
         }
     }
     resp
+}
+
+/// What the debug log shows in place of a value that could open the session.
+const HIDDEN: &str = "<hidden>";
+
+/// The URL parameters whose values the debug log shows. Every other value stays
+/// hidden, since it can be a session id or a login token.
+const SHOWN_PARAMS: [&str; 7] = [
+    "client_version",
+    "errorcode",
+    "hdlc_framing",
+    "ipv4",
+    "ipv6",
+    "outform",
+    "webtop_type",
+];
+
+/// A request target or a redirect for the debug log, with its values hidden.
+fn hide_query(target: &str) -> String {
+    let Some(start) = target.find(['?', '#']) else {
+        return target.to_string();
+    };
+    let (path, query) = target.split_at(start + 1);
+    let shown: Vec<String> = query
+        .split(['&', ';', '#'])
+        .map(|param| match param.split_once('=') {
+            Some((name, _)) if SHOWN_PARAMS.contains(&name) => param.to_string(),
+            Some((name, _)) => format!("{name}={HIDDEN}"),
+            None if param.is_empty() => String::new(),
+            None => HIDDEN.to_string(),
+        })
+        .collect();
+    format!("{path}{}", shown.join("&"))
+}
+
+/// A `Set-Cookie` header for the debug log: the name and the attributes. The
+/// value shows only when the server deletes the cookie.
+fn hide_cookie(header: &str) -> String {
+    let (cookie, attributes) = header.split_at(header.find(';').unwrap_or(header.len()));
+    match cookie.split_once('=') {
+        Some((_, "" | "deleted")) => header.to_string(),
+        Some((name, _)) => format!("{name}={HIDDEN}{attributes}"),
+        None => format!("{HIDDEN}{attributes}"),
+    }
 }
 
 /// Whether verbose F5 HTTP debug logging is enabled (`AKON_F5_DEBUG=1`).
@@ -502,6 +547,29 @@ mod tests {
     use crate::vpn::testkit::transport::MemoryTransport;
 
     #[test]
+    fn the_debug_log_hides_what_opens_the_session() {
+        assert_eq!(hide_query("/my.policy"), "/my.policy");
+        assert_eq!(
+            hide_query("/myvpn?sess=0123abcd&hdlc_framing=no&ipv4=yes&Z=/Common/x"),
+            "/myvpn?sess=<hidden>&hdlc_framing=no&ipv4=yes&Z=<hidden>"
+        );
+        assert_eq!(
+            hide_query("/my.logout.php3?errorcode=20"),
+            "/my.logout.php3?errorcode=20"
+        );
+        assert_eq!(hide_query("/a?0123abcd#0123abcd"), "/a?<hidden>&<hidden>");
+        assert_eq!(
+            hide_cookie("MRHSession=0123abcd;path=/;secure"),
+            "MRHSession=<hidden>;path=/;secure"
+        );
+        assert_eq!(hide_cookie("0123abcd"), "<hidden>");
+        assert_eq!(
+            hide_cookie("MRHSHint=deleted; path=/"),
+            "MRHSHint=deleted; path=/"
+        );
+    }
+
+    #[test]
     fn debug_ts_is_hh_mm_ss_millis() {
         // Soak logs depend on each debug line carrying a wall-clock timestamp.
         let ts = debug_ts();
@@ -744,6 +812,20 @@ mod properties {
     }
 
     proptest! {
+        #[test]
+        fn no_unknown_value_reaches_the_debug_log(
+            name in "[A-Za-z_]{1,12}",
+            secret in "[0-9]{12,40}",
+            mark in "[?#]",
+            between in "[&;#]",
+        ) {
+            prop_assume!(!SHOWN_PARAMS.contains(&name.as_str()));
+            let target = format!("https://vpn.example.com/a{mark}ipv4=yes{between}{name}={secret}");
+            prop_assert!(!hide_query(&target).contains(&secret));
+            let cookie = format!("{name}={secret}; path=/");
+            prop_assert!(!hide_cookie(&cookie).contains(&secret));
+        }
+
         #[test]
         fn a_response_with_a_length_reads_the_same_however_it_is_split(
             status in 200u16..204,
