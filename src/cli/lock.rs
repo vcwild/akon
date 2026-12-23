@@ -211,9 +211,10 @@ mod tests {
         use std::process::{Command, Stdio};
         let dir = tempfile::tempdir().unwrap();
         let path = state_path(&dir);
-        // A shell with akon's name that waits for input.
+        // A shell with akon's name that waits for input. A link, because Linux
+        // refuses to run a new copy while another test's child still has it open.
         let akon = dir.path().join("akon");
-        std::fs::copy("/bin/sh", &akon).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &akon).unwrap();
         let mut other = Command::new(&akon)
             .args(["-c", "read line"])
             .stdin(Stdio::piped())
@@ -224,6 +225,11 @@ mod tests {
         let looking = open(&path).unwrap();
         assert!(try_lock(&looking, libc::LOCK_SH).unwrap());
 
+        // The kernel gives the child its name a moment after `spawn` returns.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !is_akon(pid) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let counts = is_akon(pid);
         let found = holder(&path);
 
