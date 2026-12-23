@@ -189,6 +189,54 @@ fn vpn_on_after_a_crash_undoes_what_the_dead_akon_left() {
 }
 
 #[test]
+fn vpn_off_after_a_crash_undoes_what_the_dead_akon_left() {
+    let Some(report) = report("crash_off") else {
+        return;
+    };
+    assert_ne!(report["left_behind"], report["before"], "{report:#}");
+    assert_eq!(report["off"]["exit"], 0, "{report:#}");
+    assert_eq!(report["after"], report["before"], "{report:#}");
+}
+
+#[test]
+fn a_forged_state_file_changes_nothing_on_the_host() {
+    let Some(report) = report("forged") else {
+        return;
+    };
+    assert_eq!(report["off"]["exit"], 0, "{report:#}");
+    assert_eq!(report["before"]["wg0"], true, "{report:#}");
+    assert_eq!(report["after"], report["before"], "{report:#}");
+    assert_eq!(report["state_file_left"], false, "{report:#}");
+}
+
+fn said(command: &Value, text: &str) -> bool {
+    command["said"].as_array().is_some_and(|lines| {
+        lines
+            .iter()
+            .any(|line| line.as_str().is_some_and(|line| line.contains(text)))
+    })
+}
+
+#[test]
+fn akon_ignores_the_state_file_of_another_user() {
+    let Some(report) = report("foreign") else {
+        return;
+    };
+    if !report["skipped"].is_null() {
+        return;
+    }
+    for command in ["status", "off", "on"] {
+        let command = &report[command];
+        assert!(said(command, "belongs to another user"), "{report:#}");
+    }
+    assert_eq!(report["status"]["exit"], 1, "not connected: {report:#}");
+    assert_eq!(report["off"]["exit"], 0, "{report:#}");
+    assert!(said(&report["off"], "No active VPN connection found"));
+    assert_eq!(report["on"]["exit"], 1, "{report:#}");
+    assert_eq!(report["tunnels"], 0, "{report:#}");
+}
+
+#[test]
 fn the_vpn_outlives_the_terminal_that_started_it() {
     let Some(report) = report("hangup") else {
         return;

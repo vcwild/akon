@@ -4,8 +4,10 @@
 
 pub mod background;
 pub mod get_password;
+pub mod hidden_input;
 #[cfg(target_os = "linux")]
 pub mod lock;
 pub mod setup;
+pub mod state_file;
 pub mod supervision;
 pub mod vpn;

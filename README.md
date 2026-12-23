@@ -139,6 +139,8 @@ You'll be prompted for:
 - **PIN**: Your numeric PIN
 - **TOTP Secret**: Your TOTP secret key (Base32 encoded)
 
+The terminal does not show the PIN and the TOTP secret while you type.
+
 These credentials are stored in:
 
 - Config file: `~/.config/akon/config.toml` (server, username, protocol)
@@ -190,8 +192,9 @@ akon vpn off
 
 1. Signals the running akon VPN process to stop (it drops the TUN and reverts in-process)
 2. Replays the persisted host-teardown plan to reconcile the host (removes the
-   tun, the VPN-server pin route, restores `rp_filter`, reverts DNS) — idempotent
-   and works even if the process was already killed
+   VPN-server pin route, restores `rp_filter`, reverts DNS) — idempotent and works
+   even if the process was already killed. The kernel removes the tun when the
+   process ends. akon ignores a state file that belongs to another user
 3. Cleans up state file
 
 ### 5. Manual OTP Generation

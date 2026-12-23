@@ -7,21 +7,14 @@
 
 #[cfg(target_os = "linux")]
 use crate::cli::lock::{self, SupervisorLock};
+use crate::cli::state_file::{self, StateFile};
 use akon_core::auth::password::LoginSecrets;
 use akon_core::config::toml_config::{get_config_path, TomlConfig};
 use akon_core::error::{AkonError, VpnError};
 use colored::Colorize;
 use std::fs;
-use std::path::PathBuf;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
-
-/// State file for tracking VPN connection
-fn state_file_path() -> PathBuf {
-    std::env::var("AKON_STATE_FILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp/akon_vpn_state.json"))
-}
 
 /// Print actionable suggestions based on VPN error type.
 fn print_error_suggestions(error: &VpnError) {
@@ -140,7 +133,7 @@ async fn run_vpn_on_native(
 ) -> Result<(), AkonError> {
     let mut stop = StopSignal::new()?;
     let _lock = take_charge(state_path).await?;
-    clean_up_after_crash(state_path);
+    clean_up_after_crash(state_path)?;
     let secrets = tokio::select! {
         _ = stop.recv() => return Err(stopped_while_connecting()),
         secrets = read_login_secrets(&config.username) => secrets?,
@@ -169,7 +162,7 @@ async fn run_vpn_on_native(
     .await;
 
     stop_session(&mut backend, &mut events, true).await;
-    let _ = fs::remove_file(state_path);
+    let _ = state_file::remove(state_path);
     match outcome {
         Ok(()) => {
             println!("{} VPN disconnected", "[OK]".bright_green().bold());
@@ -189,15 +182,17 @@ async fn run_vpn_on_native(
 /// Undo what an akon that died left on the host: its pin route, `rp_filter` and
 /// DNS. Without this the new session would record them as the host's own
 /// settings. Call it with the supervisor lock held, so that no other akon owns
-/// them.
+/// them. Fails when another user's file is in the way, because then akon cannot
+/// record the new session.
 #[cfg(target_os = "linux")]
-fn clean_up_after_crash(state_path: &std::path::Path) {
-    let state = match read_recorded_state(state_path) {
-        Ok(Some(state)) => state,
-        Ok(None) => return,
+fn clean_up_after_crash(state_path: &std::path::Path) -> Result<(), AkonError> {
+    let state = match state_file::read(state_path) {
+        Ok(StateFile::Recorded(state)) => state,
+        Ok(StateFile::Missing) => return Ok(()),
+        Ok(StateFile::Foreign { owner }) => return Err(state_file_in_the_way(state_path, owner)),
         Err(e) => {
             warn!("cannot read what the last akon left behind: {e}");
-            return;
+            return Ok(());
         }
     };
     // An akon from before the lock can still run.
@@ -206,6 +201,13 @@ fn clean_up_after_crash(state_path: &std::path::Path) {
         info!("the last akon died; undoing its host changes");
         undo_recorded_session(Some(&state), state_path);
     }
+    Ok(())
+}
+
+fn state_file_in_the_way(state_path: &std::path::Path, owner: u32) -> AkonError {
+    AkonError::Vpn(VpnError::ConnectionFailed {
+        reason: state_file::foreign(state_path, owner),
+    })
 }
 
 /// How long a new supervisor waits for one that is on its way out.
@@ -232,8 +234,11 @@ async fn other_akon(state_path: &std::path::Path, patience: Duration) -> Option<
     let deadline = tokio::time::Instant::now() + patience;
     loop {
         let pid = lock::holder(state_path)?;
-        let state = read_recorded_state(state_path).ok().flatten();
-        if state.and_then(|state| state.get("pid")?.as_u64()) == Some(pid) {
+        let recorded = match state_file::read(state_path) {
+            Ok(StateFile::Recorded(state)) => state.get("pid").and_then(|pid| pid.as_u64()),
+            _ => None,
+        };
+        if recorded == Some(pid) {
             return Some(OtherAkon::Connected);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -531,7 +536,11 @@ async fn native_connect_once(
                     "server": config.server,
                     "teardown_plan": teardown_plan,
                 });
-                let _ = crate::cli::supervision::write_atomic(state_path, &state.to_string());
+                if let Err(e) =
+                    crate::cli::supervision::write_atomic(state_path, &state.to_string())
+                {
+                    warn!("cannot record the session in {}: {e}", state_path.display());
+                }
                 let _ = fs::remove_file(crate::cli::supervision::last_stop_path(
                     &crate::cli::background::vpn_log_path(),
                 ));
@@ -1093,13 +1102,15 @@ async fn run_vpn_on_native(
 
 /// Connect to the VPN (`akon vpn on`).
 pub async fn run_vpn_on(force: bool, foreground: bool) -> Result<(), AkonError> {
-    let state_path = state_file_path();
+    let state_path = state_file::path();
 
     // Handle an existing session by what its supervisor is doing.
-    if let Some(state) = fs::read_to_string(&state_path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-    {
+    let recorded = match state_file::read(&state_path) {
+        Ok(StateFile::Recorded(state)) => Some(state),
+        Ok(StateFile::Foreign { owner }) => return Err(state_file_in_the_way(&state_path, owner)),
+        Ok(StateFile::Missing) | Err(_) => None,
+    };
+    if let Some(state) = recorded {
         if let Some(pid) = state.get("pid").and_then(|p| p.as_u64()) {
             match (supervisor_verdict(&state, pid), force) {
                 (None, _) => {
@@ -1259,7 +1270,7 @@ pub async fn run_vpn_on(force: bool, foreground: bool) -> Result<(), AkonError> 
 /// — which works even if the `vpn on` process was SIGKILL'd and never ran its own
 /// cleanup. The teardown is idempotent and best-effort, so it is always safe.
 pub async fn run_vpn_off() -> Result<(), AkonError> {
-    let state_path = state_file_path();
+    let state_path = state_file::path();
     let Some(session) = find_session(&state_path)? else {
         println!(
             "{} {}",
@@ -1301,7 +1312,7 @@ pub async fn run_vpn_off() -> Result<(), AkonError> {
 /// Stop a running session before `akon setup` changes the credentials, so no
 /// supervisor keeps the old ones in memory (ADR 0004).
 pub async fn stop_before_setup() -> Result<(), AkonError> {
-    let state_path = state_file_path();
+    let state_path = state_file::path();
     let Some(session) = find_session(&state_path)? else {
         return Ok(());
     };
@@ -1327,7 +1338,14 @@ struct RecordedSession {
 /// can be left over from an akon that died. A recorded PID counts only while an
 /// akon has it, because the system may have given it to another program.
 fn find_session(state_path: &std::path::Path) -> Result<Option<RecordedSession>, AkonError> {
-    let state = read_recorded_state(state_path)?;
+    let state = match state_file::read(state_path)? {
+        StateFile::Recorded(state) => Some(state),
+        StateFile::Missing => None,
+        StateFile::Foreign { owner } => {
+            warn_about_foreign_state(state_path, owner);
+            None
+        }
+    };
     #[cfg(target_os = "linux")]
     let holder = lock::holder(state_path);
     #[cfg(not(target_os = "linux"))]
@@ -1342,23 +1360,13 @@ fn find_session(state_path: &std::path::Path) -> Result<Option<RecordedSession>,
     })
 }
 
-/// The state that `vpn on` recorded, or `None` when no session is recorded.
-fn read_recorded_state(
-    state_path: &std::path::Path,
-) -> Result<Option<serde_json::Value>, AkonError> {
-    if !state_path.exists() {
-        return Ok(None);
-    }
-    let state_content = fs::read_to_string(state_path).map_err(|e| {
-        AkonError::Vpn(VpnError::ConnectionFailed {
-            reason: format!("Failed to read state file: {}", e),
-        })
-    })?;
-    serde_json::from_str(&state_content).map(Some).map_err(|e| {
-        AkonError::Vpn(VpnError::ConnectionFailed {
-            reason: format!("Failed to parse state file: {}", e),
-        })
-    })
+/// Say that akon leaves another user's state file alone.
+fn warn_about_foreign_state(state_path: &std::path::Path, owner: u32) {
+    println!(
+        "{} {}",
+        "[WARN]".bright_yellow(),
+        state_file::foreign(state_path, owner).bright_white()
+    );
 }
 
 /// How long `vpn off` waits for the supervisor to stop cleanly before it
@@ -1426,13 +1434,13 @@ fn undo_recorded_session(
     state: Option<&serde_json::Value>,
     state_path: &std::path::Path,
 ) -> Option<akon_core::vpn::f5::TeardownReport> {
-    use akon_core::vpn::f5::teardown::{teardown_host, HostTeardownPlan};
+    use akon_core::vpn::f5::teardown::{replay_recorded_plan, HostTeardownPlan};
 
     let plan: HostTeardownPlan = state
         .and_then(|state| state.get("teardown_plan"))
         .and_then(|p| serde_json::from_value(p.clone()).ok())
         .unwrap_or_default();
-    let report = (!plan.is_empty()).then(|| teardown_host(&plan));
+    let report = (!plan.is_empty()).then(|| replay_recorded_plan(&plan));
     if let Some(report) = &report {
         for action in &report.actions {
             info!(action = %action, "native teardown");
@@ -1442,11 +1450,9 @@ fn undo_recorded_session(
         }
     }
 
-    match fs::remove_file(state_path) {
-        Ok(()) => {}
-        // The supervisor removes it when it stops cleanly.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => warn!("failed to remove state file: {e}"),
+    // The supervisor already removed it when it stopped cleanly.
+    if let Err(e) = state_file::remove(state_path) {
+        warn!("failed to remove state file: {e}");
     }
     report
 }
@@ -1456,7 +1462,7 @@ async fn stop_recorded_session(
     _session: &RecordedSession,
     state_path: &std::path::Path,
 ) -> Option<akon_core::vpn::f5::TeardownReport> {
-    let _ = fs::remove_file(state_path);
+    let _ = state_file::remove(state_path);
     None
 }
 
@@ -1668,10 +1674,18 @@ fn print_active(state: colored::ColoredString, detail: String) {
 pub fn run_vpn_status() -> Result<(), AkonError> {
     use chrono::{DateTime, Utc};
 
-    let state_path = state_file_path();
+    let state_path = state_file::path();
 
     // No state file -> not connected, or stopped by recovery (exit 1).
-    if !state_path.exists() {
+    let state = match state_file::read(&state_path)? {
+        StateFile::Recorded(state) => Some(state),
+        StateFile::Missing => None,
+        StateFile::Foreign { owner } => {
+            warn_about_foreign_state(&state_path, owner);
+            None
+        }
+    };
+    let Some(state) = state else {
         let last_stop_path =
             crate::cli::supervision::last_stop_path(&crate::cli::background::vpn_log_path());
         print_status_header();
@@ -1695,18 +1709,7 @@ pub fn run_vpn_status() -> Result<(), AkonError> {
             "akon vpn on".bright_cyan()
         );
         std::process::exit(1);
-    }
-
-    let state_content = fs::read_to_string(&state_path).map_err(|e| {
-        AkonError::Vpn(VpnError::ConnectionFailed {
-            reason: format!("Failed to read state file: {}", e),
-        })
-    })?;
-    let state: serde_json::Value = serde_json::from_str(&state_content).map_err(|e| {
-        AkonError::Vpn(VpnError::ConnectionFailed {
-            reason: format!("Failed to parse state file: {}", e),
-        })
-    })?;
+    };
 
     let record = StatusRecord::from_json(&state);
     let present = record
@@ -2081,7 +2084,7 @@ mod session_tests {
         let state_path = dir.path().join("state.json");
         fs::write(&state_path, r#"{"pid":1}"#).unwrap();
 
-        clean_up_after_crash(&state_path);
+        clean_up_after_crash(&state_path).unwrap();
 
         assert!(!state_path.exists());
     }
