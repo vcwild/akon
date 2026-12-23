@@ -23,7 +23,9 @@ Scenarios:
   crash      akon is killed, then `akon vpn on` and `akon vpn off` run.
   crash_off  akon is killed, then only `akon vpn off` runs.
   stuck_off  akon hangs, so `akon vpn off` has to kill it.
+  stuck_lost akon hangs, and its state file is damaged.
   pipe       a pipe that nobody writes to replaces the state file.
+  hidden     another user's file replaces the state file of a running akon.
   forged     `akon vpn off` gets a state file that akon did not write.
   foreign    another user's file is at the path of the state file.
   hangup     the terminal closes as soon as `akon vpn on` returns.
@@ -419,6 +421,18 @@ def scenario_stuck_off(args, work, cert, server_ns):
     return {"before": before, "after": after, "off": off, "akon_exit": akon.wait(5)}
 
 
+def scenario_stuck_lost(args, work, cert, server_ns):
+    """Without a plan nobody can undo the changes, so `vpn off` must say so."""
+    akon, _ = start_akon(args.akon, work, cert)
+    wait_for("a tunnel", tun_state, 20)
+    path = akon_env(work, cert)["AKON_STATE_FILE"]
+    wait_for("the state file", lambda: os.path.exists(path), 5)
+    akon.send_signal(signal.SIGSTOP)
+    with open(path, "w") as f:
+        f.write("not JSON")
+    return {"off": akon_once(args, akon_env(work, cert), "off"), "akon_exit": akon.wait(5)}
+
+
 def scenario_pipe(args, work, cert, server_ns):
     """akon lives on without its state file, and `vpn off` still stops it."""
     before = host_state()
@@ -475,16 +489,37 @@ def scenario_forged(args, work, cert, server_ns):
             "state_file_left": os.path.exists(env["AKON_STATE_FILE"])}
 
 
+def mount_foreign_file(path):
+    """Put a file of a user that this namespace does not know at `path`, as a
+    read-only mount, so that nothing here can change it. Returns the owner."""
+    run("mount", "--bind", "/etc/passwd", path)
+    run("mount", "-o", "remount,bind,ro", path)
+    return os.stat(path).st_uid
+
+
+def scenario_hidden(args, work, cert, server_ns):
+    """The commands name the running akon, and `vpn off` still stops it."""
+    before = host_state()
+    akon, _ = start_akon(args.akon, work, cert)
+    wait_for("a tunnel", tun_state, 20)
+    env = akon_env(work, cert)
+    path = env["AKON_STATE_FILE"]
+    wait_for("the state file", lambda: os.path.exists(path), 5)
+    if mount_foreign_file(path) == 0:
+        stop(akon)
+        return {"skipped": "run this as a normal user"}
+    return {"pid": akon.pid, "status": akon_once(args, env, "status"),
+            "on": akon_once(args, env, "on"), "off": akon_once(args, env, "off"),
+            "before": before, "after": host_state(), "akon_exit": akon.wait(5)}
+
+
 def scenario_foreign(args, work, cert, server_ns):
-    """A file of a user that this namespace does not know, as a read-only mount,
-    so that nothing here can change it."""
+    """A file of another user is there before akon starts."""
     env = akon_env(work, cert)
     path = env["AKON_STATE_FILE"]
     with open(path, "w"):
         pass
-    run("mount", "--bind", "/etc/passwd", path)
-    run("mount", "-o", "remount,bind,ro", path)
-    owner = os.stat(path).st_uid
+    owner = mount_foreign_file(path)
     if owner == 0:
         return {"skipped": "run this as a normal user"}
     return {"owner": owner, "status": akon_once(args, env, "status"),
@@ -537,7 +572,9 @@ COMMANDS = {
     "crash": scenario_crash,
     "crash_off": scenario_crash_off,
     "stuck_off": scenario_stuck_off,
+    "stuck_lost": scenario_stuck_lost,
     "pipe": scenario_pipe,
+    "hidden": scenario_hidden,
     "forged": scenario_forged,
     "foreign": scenario_foreign,
     "hangup": scenario_hangup,

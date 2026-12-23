@@ -51,8 +51,11 @@ from another user's file, but it cannot stop a caller who writes their own file.
 - A new kind of host change needs a new rule in `HostTeardownPlan::replayable`. Without
   the rule, akon does not undo that change after a crash. Add the change to
   `host_state` in `test-support/recovery_netns.py`, so that the crash scenarios check it.
-- A caller can still remove a `/32` route or change the host-wide `rp_filter`. Any user
-  who can start akon can already do more with `akon vpn on` and a server of their own.
+- A caller can still remove a `/32` route, change the host-wide `rp_filter` or revert the
+  DNS of another VPN's `tun<N>`. Any user who can start akon can already do more with
+  `akon vpn on` and a server of their own.
+- When akon hangs and its state file is damaged, `akon vpn off` kills akon and has no plan
+  to replay. It says that akon's host changes can remain.
 - On a host with several users, `akon vpn status` no longer shows another user's session.
 - Root without `sudo`, as after `su`, believes only root's own file. `akon vpn off` still
   stops a running akon of any user, because it finds that akon through the lock. It does

@@ -11,11 +11,14 @@
 //!   3. loosens `rp_filter` on the tun and on `all` (sysctl).
 //!   4. points the host resolver (systemd-resolved/resolvconf) at the VPN DNS.
 //!
-//! To guarantee a production host can always recover its connectivity, every one
-//! of these must be undone by `akon vpn off` — **even if the `vpn on` process was
-//! SIGKILL'd / OOM-killed** and its in-memory cleanup never ran. We therefore
-//! persist a [`HostTeardownPlan`] to the state file at connect time and replay it
-//! with [`replay_recorded_plan`]. [`teardown_host`] is fully **idempotent** and
+//! To guarantee a production host can always recover its connectivity, nothing of
+//! this may stay after `akon vpn off` — **even if the `vpn on` process was
+//! SIGKILL'd / OOM-killed** and its in-memory cleanup never ran. The kernel then
+//! removes the tun with its routes and its `rp_filter`. The pin route, the
+//! `rp_filter` of `all` and the DNS outlive the process. We therefore persist a
+//! [`HostTeardownPlan`] to the state file at connect time, and
+//! [`replay_recorded_plan`] undoes these three. [`teardown_host`] undoes the whole
+//! plan of a process that still runs. Both are fully **idempotent** and
 //! **best-effort**: it is safe to run when nothing is present, and a failure on
 //! one step never aborts the others, so partial leaks are always cleaned on the
 //! next `off`/`reset`.
@@ -66,17 +69,13 @@ impl HostTeardownPlan {
     /// line for each entry that no akon ever records. `current` is the index of
     /// the interface that has the tun's name now.
     ///
-    /// The tun, its `rp_filter` and its DNS need no replay while another program has
-    /// the name: the kernel deletes the tun when its akon exits. The plan leaves
-    /// them out without a line, since akon does record them.
+    /// akon also records the tun and its `rp_filter`. They need no replay, because
+    /// the kernel deletes the tun when its akon exits. The DNS needs none when
+    /// another program has the tun's name by now. All three are left out without a
+    /// line.
     #[cfg(target_os = "linux")]
     fn replayable(&self, current: Option<u32>) -> (Self, Vec<String>) {
         let mut refused = Vec::new();
-        if let Some(device) = self.device.as_ref().filter(|name| !is_tun_name(name)) {
-            refused.push(format!(
-                "ignored device {device:?}: akon never records this"
-            ));
-        }
         let mut keep = |allowed: bool, entry: String| {
             if !allowed {
                 refused.push(format!("ignored {entry}: akon never records this"));
@@ -112,8 +111,12 @@ impl HostTeardownPlan {
             })
             .filter(|_| !self.device_is_foreign(current))
             .cloned();
+        if let Some(name) = &self.device {
+            keep(is_tun_name(name), format!("device {name:?}"));
+        }
 
         let plan = Self {
+            // The caller can know the right index, so the index proves nothing.
             device: None,
             ifindex: None,
             extra_routes,
@@ -353,12 +356,6 @@ mod tests {
     }
 
     #[test]
-    fn a_replay_never_deletes_an_interface() {
-        // The attacker can read the right index, so the index proves nothing.
-        assert_eq!(recorded().replayable(Some(7)).0.device, None);
-    }
-
-    #[test]
     fn a_replay_leaves_the_dns_of_another_vpn_alone() {
         let dns = |ifindex, current| {
             let plan = HostTeardownPlan {
@@ -403,7 +400,12 @@ mod tests {
         let (plan, refused) = forged.replayable(None);
 
         assert!(plan.is_empty(), "{plan:?}");
-        assert_eq!(refused.len(), 1 + 3 + 7 + 1, "{refused:?}");
+        let device_and_dns = 2;
+        assert_eq!(
+            refused.len(),
+            device_and_dns + forged.extra_routes.len() + forged.rp_filter_restore.len(),
+            "{refused:?}"
+        );
     }
 
     #[test]

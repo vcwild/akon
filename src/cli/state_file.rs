@@ -4,6 +4,15 @@
 //! before akon does. What it says decides which process akon stops and what akon
 //! undoes on the host. So akon believes a file only from the user who runs it or
 //! from root (ADR 0006).
+//!
+//! What each reader does with a file that it cannot use:
+//!
+//! | Reader | another user's file | a damaged file |
+//! | --- | --- | --- |
+//! | `vpn on` | fails | goes on, and replaces it |
+//! | `vpn off`, `setup` | warn, and stop a running akon | stop a running akon, or fail |
+//! | `vpn status` | warns, or fails when this user's akon runs | fails |
+//! | the supervisor | keeps the session, and logs it | keeps the session, and logs it |
 
 use akon_core::error::{AkonError, VpnError};
 use nix::unistd::geteuid;

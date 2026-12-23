@@ -102,6 +102,8 @@ pub fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
 pub struct Supervision {
     path: PathBuf,
     record: SupervisorRecord,
+    /// The last write failed, and the log says so.
+    write_failed: bool,
 }
 
 impl Supervision {
@@ -114,6 +116,7 @@ impl Supervision {
                 heartbeat_ms: monotonic_ms(),
                 last_recovery: None,
             },
+            write_failed: false,
         }
     }
 
@@ -141,9 +144,16 @@ impl Supervision {
     /// Prove the supervisor is alive.
     pub fn beat(&mut self) {
         self.record.heartbeat_ms = monotonic_ms();
-        if let Err(e) = self.write() {
-            tracing::warn!("cannot write the supervisor state: {e}");
+        // A heartbeat comes every few seconds, so log only a change.
+        let written = self.write();
+        match &written {
+            Err(e) if !self.write_failed => {
+                tracing::warn!("cannot write the supervisor state: {e}");
+            }
+            Ok(()) if self.write_failed => tracing::info!("the supervisor state is written again"),
+            _ => {}
         }
+        self.write_failed = written.is_err();
     }
 
     fn write(&self) -> io::Result<()> {

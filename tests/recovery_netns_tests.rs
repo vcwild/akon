@@ -209,7 +209,39 @@ fn vpn_off_leaves_nothing_behind_when_it_has_to_kill_akon() {
 }
 
 #[test]
-fn a_pipe_in_place_of_the_state_file_does_not_hang_akon() {
+fn vpn_off_says_so_when_it_cannot_undo_what_a_hung_akon_changed() {
+    let Some(report) = report("stuck_lost") else {
+        return;
+    };
+    let said = report["off"]["said"].to_string();
+    assert_eq!(report["akon_exit"], -libc::SIGKILL, "{report:#}");
+    assert!(said.contains("Restart the host"), "{report:#}");
+    assert!(!said.contains("networking restored"), "{report:#}");
+}
+
+#[test]
+fn a_running_akon_is_named_and_stopped_behind_another_users_file() {
+    let Some(report) = report("hidden") else {
+        return;
+    };
+    if let Some(why) = report["skipped"].as_str() {
+        eprintln!("skipping: {why}");
+        return;
+    }
+    let akon = format!("akon (PID {}) runs", report["pid"]);
+    for command in ["status", "on"] {
+        assert_ne!(report[command]["exit"], 0, "{report:#}");
+        let said = report[command]["said"].to_string();
+        assert!(said.contains(&akon), "{command}: {report:#}");
+        assert!(!said.contains("not connected"), "{command}: {report:#}");
+    }
+    assert_eq!(report["off"]["exit"], 0, "{report:#}");
+    assert_eq!(report["akon_exit"], 0, "{report:#}");
+    assert_eq!(report["after"], report["before"], "{report:#}");
+}
+
+#[test]
+fn vpn_off_stops_an_akon_that_lost_its_state_file_to_a_pipe() {
     let Some(report) = report("pipe") else {
         return;
     };
