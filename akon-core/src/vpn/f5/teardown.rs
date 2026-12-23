@@ -100,7 +100,10 @@ impl HostTeardownPlan {
         let dns_iface = self
             .dns_iface
             .as_ref()
-            .filter(|iface| keep(is_tun_name(iface), format!("DNS interface {iface:?}")))
+            .filter(|iface| {
+                let own = is_tun_name(iface) && self.device.as_ref() == Some(iface);
+                keep(own, format!("DNS interface {iface:?}"))
+            })
             .filter(|_| current.is_none() || current == self.ifindex)
             .cloned();
 
@@ -283,7 +286,7 @@ fn parse_cidr(s: &str) -> Option<(std::net::Ipv4Addr, u8)> {
     (prefix <= 32).then_some((ip, prefix))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use proptest::prelude::*;
@@ -363,6 +366,12 @@ mod tests {
         assert_eq!(dns(None, Some(9)), None, "a plan from akon 2");
         assert!(dns(None, None).is_some(), "resolvconf keeps old entries");
         assert!(dns(Some(7), Some(7)).is_some(), "the tun is on its way out");
+
+        let other_name = HostTeardownPlan {
+            device: Some("tun5".into()),
+            ..recorded()
+        };
+        assert_eq!(other_name.replayable(None).0.dns_iface, None);
     }
 
     #[test]
@@ -440,6 +449,7 @@ mod tests {
                 prop_assert!(["0", "1", "2"].contains(&value.as_str()));
             }
             if let Some(iface) = &plan.dns_iface {
+                prop_assert!(current.is_none() || current == ifindex);
                 prop_assert!(iface.starts_with("tun"));
                 prop_assert!(iface[3..].bytes().all(|b| b.is_ascii_digit()));
             }
@@ -496,7 +506,6 @@ mod tests {
     //     openconnect `cleanup_tests`: "cleanup when nothing running",
     //     idempotency, graceful handling of missing resources). ---
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn teardown_of_empty_plan_is_a_no_op() {
         // The "no active connection" case: nothing to reconcile, no actions,
@@ -512,7 +521,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn teardown_of_missing_resources_is_graceful_and_idempotent() {
         // A plan pointing at a device/route that does not exist must not panic

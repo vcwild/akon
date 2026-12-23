@@ -83,12 +83,12 @@ pub fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
+    // Never write into a file or a link that somebody put there.
+    let _ = std::fs::remove_file(&tmp);
     std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)?
         .write_all(contents.as_bytes())?;
     std::fs::rename(&tmp, path).map_err(|e| {

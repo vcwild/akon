@@ -22,6 +22,7 @@ Scenarios:
   off_early  `akon vpn off` runs while `akon vpn on` still connects.
   crash      akon is killed, then `akon vpn on` and `akon vpn off` run.
   crash_off  akon is killed, then only `akon vpn off` runs.
+  stuck_off  akon hangs, so `akon vpn off` has to kill it.
   forged     `akon vpn off` gets a state file that akon did not write.
   foreign    another user's file is at the path of the state file.
   hangup     the terminal closes as soon as `akon vpn on` returns.
@@ -403,6 +404,18 @@ def scenario_crash_off(args, work, cert, server_ns):
     return {"before": before, "left_behind": left_behind, "after": host_state(), "off": off}
 
 
+def scenario_stuck_off(args, work, cert, server_ns):
+    """Nothing is left when `vpn off` returns, though akon undid nothing itself."""
+    rp_filter("1")
+    before = host_state()
+    akon, _ = start_akon(args.akon, work, cert)
+    wait_for("a tunnel", tun_state, 20)
+    akon.send_signal(signal.SIGSTOP)
+    off = akon_once(args, akon_env(work, cert), "off")
+    after = host_state()
+    return {"before": before, "after": after, "off": off, "akon_exit": akon.wait(5)}
+
+
 def akon_once(args, env, command):
     done = subprocess.run([args.akon, "vpn", command], env=env, capture_output=True, text=True)
     return {"exit": done.returncode, "said": (done.stdout + done.stderr).splitlines()}
@@ -503,6 +516,7 @@ COMMANDS = {
     "off_early": scenario_off_early,
     "crash": scenario_crash,
     "crash_off": scenario_crash_off,
+    "stuck_off": scenario_stuck_off,
     "forged": scenario_forged,
     "foreign": scenario_foreign,
     "hangup": scenario_hangup,

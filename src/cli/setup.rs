@@ -304,18 +304,27 @@ fn prompt_password(prompt: &str) -> Result<String, AkonError> {
     if !stdin.is_terminal() {
         return prompt_input(&format!("{prompt}: "));
     }
-    print!("{prompt} (hidden): ");
-    io::stdout().flush().map_err(AkonError::Io)?;
+    loop {
+        print!("{prompt} (hidden): ");
+        io::stdout().flush().map_err(AkonError::Io)?;
 
-    match hidden_input::read_line(stdin.as_fd(), &mut stdin.lock()) {
-        Ok(input) => Ok(input.trim_end().to_string()),
-        Err(e) => {
-            println!();
-            if e.kind() == io::ErrorKind::Interrupted {
-                // The terminal is as before, so Ctrl-C can end akon as usual.
-                let _ = raise(Signal::SIGINT);
+        match hidden_input::read_line(stdin.as_fd(), &mut stdin.lock()) {
+            Ok(input) => return Ok(input.trim_end().to_string()),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => println!(
+                "{} {}",
+                "[ERROR]".bright_red().bold(),
+                "The input has a control key in it. Please try again."
+                    .bright_red()
+                    .bold()
+            ),
+            Err(e) => {
+                println!();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    // The terminal is as before, so Ctrl-C can end akon as usual.
+                    let _ = raise(Signal::SIGINT);
+                }
+                return Err(AkonError::Io(e));
             }
-            Err(AkonError::Io(e))
         }
     }
 }

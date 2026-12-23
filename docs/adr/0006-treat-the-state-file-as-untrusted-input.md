@@ -52,3 +52,9 @@ from another user's file, but it cannot stop a caller who writes their own file.
 - A caller can still remove a `/32` route or change the host-wide `rp_filter`. Any user
   who can start akon can already do more with `akon vpn on` and a server of their own.
 - On a host with several users, `akon vpn status` no longer shows another user's session.
+- Root without `sudo`, as after `su`, believes only root's own file. `akon vpn off` still
+  stops a running akon of any user, because it finds that akon through the lock. It does
+  not undo what a dead akon of another user left behind.
+- A local user who creates a file at this path stops `akon vpn on` for all other users.
+  The same user could already do that with the lock file. The error message names the
+  owner of the file.

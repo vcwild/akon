@@ -199,6 +199,16 @@ fn vpn_off_after_a_crash_undoes_what_the_dead_akon_left() {
 }
 
 #[test]
+fn vpn_off_leaves_nothing_behind_when_it_has_to_kill_akon() {
+    let Some(report) = report("stuck_off") else {
+        return;
+    };
+    assert_eq!(report["akon_exit"], -libc::SIGKILL, "{report:#}");
+    assert_eq!(report["off"]["exit"], 0, "{report:#}");
+    assert_eq!(report["after"], report["before"], "{report:#}");
+}
+
+#[test]
 fn a_forged_state_file_changes_nothing_on_the_host() {
     let Some(report) = report("forged") else {
         return;

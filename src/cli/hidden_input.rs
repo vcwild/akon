@@ -8,9 +8,10 @@ use std::os::fd::BorrowedFd;
 
 /// A terminal that does not show what the user types, until this is dropped.
 ///
-/// The interrupt key (Ctrl-C) sends no signal meanwhile, because a signal would
-/// end akon and leave the terminal hidden. It ends the line instead, so akon sees
-/// it at once.
+/// No key sends a signal meanwhile, because a signal would end or stop akon and
+/// leave the terminal hidden. The interrupt key (Ctrl-C) ends the line instead, so
+/// akon sees it at once. A signal from another program, such as `kill`, still
+/// leaves the terminal hidden; `stty sane` shows the input again.
 struct HiddenTerminal<'a> {
     terminal: BorrowedFd<'a>,
     before: Termios,
@@ -43,7 +44,9 @@ impl Drop for HiddenTerminal<'_> {
 }
 
 /// Read one line from `input`, which reads from `terminal`, without showing it.
-/// The interrupt key gives an error of the kind [`io::ErrorKind::Interrupted`].
+/// The interrupt key gives an error of the kind [`io::ErrorKind::Interrupted`]. A
+/// line with other control keys, such as Ctrl-Z or an arrow key, gives
+/// [`io::ErrorKind::InvalidData`], because the user cannot see that they are in it.
 pub fn read_line(terminal: BorrowedFd<'_>, input: &mut impl BufRead) -> io::Result<String> {
     let hidden = HiddenTerminal::new(terminal)?;
     let interrupt = hidden.interrupt_key();
@@ -69,7 +72,13 @@ pub fn read_line(terminal: BorrowedFd<'_>, input: &mut impl BufRead) -> io::Resu
             Some(_) => return Err(io::ErrorKind::Interrupted.into()),
         }
     }
-    String::from_utf8(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()))
+    match String::from_utf8(line) {
+        Ok(line) if !line.trim_end().chars().any(char::is_control) => Ok(line),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the input is not plain text",
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +149,15 @@ mod tests {
         let (read, shown) = type_at_prompt(b"JBSW\x03");
         assert_eq!(read.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert_eq!(shown, "");
+    }
+
+    #[test]
+    fn control_keys_never_get_into_a_secret() {
+        for keys in ["12\x1a34\n", "12\x1c34\n", "12\x1b[D34\n"] {
+            let (read, shown) = type_at_prompt(keys.as_bytes());
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(shown, "\r\n");
+        }
     }
 
     #[test]
