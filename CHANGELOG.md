@@ -3,6 +3,17 @@
 All notable changes to akon are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [3.0.1] — 2026-12-23
+
+### Security
+
+- **The debug log hides session cookies and session ids.** With
+  `AKON_F5_DEBUG=1`, akon wrote them in full to its output and to `vpn.log`.
+  With such a value another person can use the session until it ends. Versions
+  2.0.0 to 3.0.0 do this. Before you share a log from one of them, delete the
+  lines that contain `[f5-http]`. The log still shows the name of the VPN server
+  and its addresses.
+
 ## [3.0.0] — 2026-12-23
 
 akon now recovers a frozen tunnel by itself, usually within a few seconds.
