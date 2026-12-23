@@ -19,7 +19,8 @@ akon 2.0.0 to 3.0.1, first of all on hosts with more than one user.
   it makes itself.
 - **akon ignores the state file of another user.** `akon vpn on` stops and names the
   file and its owner. `akon vpn off`, `akon vpn status` and `akon setup` show a
-  warning and go on without the file. Before, a file that another user created during
+  warning and go on without the file. When a running akon is behind that file,
+  `akon vpn on` and `akon vpn status` stop and name that akon. Before, a file that another user created during
   the login could also stop or crash the running akon.
 - **`akon setup` hides the TOTP secret and the PIN while you type.** Earlier versions
   show both on the screen.
@@ -28,10 +29,12 @@ akon 2.0.0 to 3.0.1, first of all on hosts with more than one user.
 
 - `akon vpn off` after a crash no longer deletes the tunnel interface. The kernel
   already deletes it when akon exits.
-- The build needs 173 packages instead of 345, because akon no longer lists crates that
-  it does not use. The other packages keep their versions.
+- `Cargo.lock` lists 173 packages instead of 345, because akon no longer names crates
+  that it does not use. The other packages keep their versions.
 - `akon vpn off` stops a running akon whose state file is damaged. If that akon also
   hangs, the command says that host changes can remain.
+- `akon vpn off` no longer reports success when another akon still controls the host's
+  network. It also undoes a session that akon recorded just before it hung.
 - `akon vpn off` reports an error when the running akon belongs to another user.
   Before, it waited 17 s and then reported success.
 - On a host with several users, `akon vpn status` shows only your own session, or one

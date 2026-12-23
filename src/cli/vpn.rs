@@ -1302,27 +1302,17 @@ pub async fn run_vpn_off() -> Result<(), AkonError> {
             .bright_white()
             .bold()
     );
-    match stop_recorded_session(&session, &state_path).await {
-        Cleanup::Replayed(report) => {
-            for action in &report.actions {
-                println!("   {} {}", "[CLEAN]".bright_green(), action);
-            }
+    let cleanup = stop_recorded_session(&session, &state_path).await;
+    if let Some(problem) = cleanup.problem() {
+        print_warning(problem);
+        return Ok(());
+    }
+    if let Cleanup::Replayed(report) = &cleanup {
+        for action in &report.actions {
+            println!("   {} {}", "[CLEAN]".bright_green(), action);
         }
-        Cleanup::NothingRecorded => println!(
-            "{} {}",
-            "[WARN]".bright_yellow(),
-            "No teardown plan recorded; nothing host-level to reconcile".dimmed()
-        ),
-        Cleanup::Unknown => {
-            println!(
-                "{} {}",
-                "[WARN]".bright_yellow(),
-                "akon hung and was killed, and it left no teardown plan. Its route to the VPN \
-                 server, `rp_filter` and DNS can remain. Restart the host to clear them"
-                    .bright_yellow()
-            );
-            return Ok(());
-        }
+    } else {
+        print_warning("No teardown plan recorded; nothing host-level to reconcile");
     }
     println!(
         "{} {}",
@@ -1350,7 +1340,10 @@ pub async fn stop_before_setup() -> Result<(), AkonError> {
         "[..]".bright_yellow(),
         "akon vpn on".bright_cyan()
     );
-    stop_recorded_session(&session, &state_path).await;
+    let cleanup = stop_recorded_session(&session, &state_path).await;
+    if let Some(problem) = cleanup.problem() {
+        print_warning(problem);
+    }
     Ok(())
 }
 
@@ -1366,13 +1359,35 @@ struct RecordedSession {
 /// What the end of a session did to the host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug)]
+#[must_use]
 enum Cleanup {
     /// akon replayed the recorded plan.
     Replayed(akon_core::vpn::f5::TeardownReport),
-    /// No plan was recorded, or another akon is in charge of the host now.
+    /// No plan was recorded.
     NothingRecorded,
-    /// The supervisor was killed before it undid its changes, and it left no plan.
+    /// Another akon has the lock, so the host's network is its own.
+    LeftToAnotherAkon,
+    /// The supervisor was killed before it undid its changes, and akon has no plan
+    /// to replay.
     Unknown,
+}
+
+impl Cleanup {
+    /// What the user must know when the host is not restored.
+    fn problem(&self) -> Option<&'static str> {
+        match self {
+            Cleanup::Replayed(_) | Cleanup::NothingRecorded => None,
+            Cleanup::LeftToAnotherAkon => Some(
+                "An akon still controls the host's network, so this command undid nothing. \
+                 Run `akon vpn off` again to stop it",
+            ),
+            Cleanup::Unknown => Some(
+                "akon hung and was killed, and there is no teardown plan to replay. Its route \
+                 to the VPN server, `rp_filter` and DNS can remain. Restart the host to clear \
+                 them",
+            ),
+        }
+    }
 }
 
 /// Find the session to stop. The lock's holder comes first, since a state file
@@ -1420,17 +1435,17 @@ fn is_permitted(sent: nix::Result<()>) -> bool {
     sent != Err(nix::errno::Errno::EPERM)
 }
 
-/// Say that akon leaves another user's state file alone.
-fn warn_about_foreign_state(state_path: &std::path::Path, owner: u32) {
-    println!(
-        "{} {}",
-        "[WARN]".bright_yellow(),
-        state_file::foreign(state_path, owner).bright_white()
-    );
+fn print_warning(text: &str) {
+    println!("{} {}", "[WARN]".bright_yellow(), text.bright_white());
 }
 
-/// The error when another user's file took the place of the state file while an
-/// akon of this user runs. `None` when no such akon runs.
+/// Say that akon leaves another user's state file alone.
+fn warn_about_foreign_state(state_path: &std::path::Path, owner: u32) {
+    print_warning(&state_file::foreign(state_path, owner));
+}
+
+/// The error when another user's file is at the path of the state file while an
+/// akon runs that this user may stop. `None` when no such akon runs.
 fn hidden_session(state_path: &std::path::Path, owner: u32) -> Option<AkonError> {
     #[cfg(target_os = "linux")]
     let holder = lock::holder(state_path);
@@ -1439,7 +1454,7 @@ fn hidden_session(state_path: &std::path::Path, owner: u32) -> Option<AkonError>
     let pid = holder.filter(|pid| may_signal(*pid))?;
     Some(AkonError::Vpn(VpnError::ConnectionFailed {
         reason: format!(
-            "akon (PID {pid}) runs, but {} now belongs to another user (uid {owner}), so its \
+            "akon (PID {pid}) runs, but {} belongs to another user (uid {owner}), so its \
              state is unknown. Run `akon vpn off` to stop it",
             state_path.display()
         ),
@@ -1490,7 +1505,7 @@ async fn stop_recorded_session(session: &RecordedSession, state_path: &std::path
         Ok(Some(lock)) => Some(lock),
         Ok(None) => {
             warn!("another akon is connecting; leaving the host's network to it");
-            return Cleanup::NothingRecorded;
+            return Cleanup::LeftToAnotherAkon;
         }
         Err(e) => {
             warn!("cannot take the supervisor lock: {e}");
@@ -1498,8 +1513,13 @@ async fn stop_recorded_session(session: &RecordedSession, state_path: &std::path
         }
     };
 
-    // 2) Undo the host changes.
-    match undo_recorded_session(session.state.as_ref(), state_path) {
+    // 2) Undo the host changes. The supervisor can record its session after
+    //    `find_session` read the file, so what the file says now comes first.
+    let latest = match state_file::read(state_path) {
+        Ok(StateFile::Recorded(state)) => Some(state),
+        _ => None,
+    };
+    match undo_recorded_session(latest.as_ref().or(session.state.as_ref()), state_path) {
         Some(report) => Cleanup::Replayed(report),
         None if killed => Cleanup::Unknown,
         None => Cleanup::NothingRecorded,
@@ -2222,9 +2242,28 @@ mod session_tests {
             .unwrap()
             .unwrap();
 
-        stop_recorded_session(&session, &state_path).await;
+        let cleanup = stop_recorded_session(&session, &state_path).await;
 
         assert!(state_path.exists(), "the state file is the new akon's");
+        assert!(matches!(cleanup, Cleanup::LeftToAnotherAkon), "{cleanup:?}");
+    }
+
+    #[tokio::test]
+    async fn a_session_recorded_after_vpn_off_looked_is_still_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        let still_connecting = RecordedSession {
+            supervisor: None,
+            state: None,
+        };
+        // A replay of this plan changes nothing on the host.
+        let state = r#"{"pid":1,"teardown_plan":{"device":"tun999999"}}"#;
+        fs::write(&state_path, state).unwrap();
+
+        let cleanup = stop_recorded_session(&still_connecting, &state_path).await;
+
+        assert!(matches!(cleanup, Cleanup::Replayed(_)), "{cleanup:?}");
+        assert!(!state_path.exists());
     }
 }
 

@@ -86,6 +86,10 @@ fn report(scenario: &str) -> Option<Value> {
         });
     eprintln!("{scenario}: {report:#}");
     assert_eq!(report["ok"], true, "{scenario} failed: {}", report["error"]);
+    if let Some(why) = report["skipped"].as_str() {
+        eprintln!("skipping {scenario}: {why}");
+        return None;
+    }
     Some(report)
 }
 
@@ -93,6 +97,14 @@ fn ms(report: &Value, key: &str) -> u64 {
     report[key]
         .as_u64()
         .unwrap_or_else(|| panic!("{key} missing"))
+}
+
+fn said(command: &Value, text: &str) -> bool {
+    command["said"].as_array().is_some_and(|lines| {
+        lines
+            .iter()
+            .any(|line| line.as_str().is_some_and(|line| line.contains(text)))
+    })
 }
 
 fn logged(report: &Value, text: &str) -> bool {
@@ -213,10 +225,10 @@ fn vpn_off_says_so_when_it_cannot_undo_what_a_hung_akon_changed() {
     let Some(report) = report("stuck_lost") else {
         return;
     };
-    let said = report["off"]["said"].to_string();
+    let off = &report["off"];
     assert_eq!(report["akon_exit"], -libc::SIGKILL, "{report:#}");
-    assert!(said.contains("Restart the host"), "{report:#}");
-    assert!(!said.contains("networking restored"), "{report:#}");
+    assert!(said(off, "Restart the host"), "{report:#}");
+    assert!(!said(off, "networking restored"), "{report:#}");
 }
 
 #[test]
@@ -224,16 +236,12 @@ fn a_running_akon_is_named_and_stopped_behind_another_users_file() {
     let Some(report) = report("hidden") else {
         return;
     };
-    if let Some(why) = report["skipped"].as_str() {
-        eprintln!("skipping: {why}");
-        return;
-    }
     let akon = format!("akon (PID {}) runs", report["pid"]);
     for command in ["status", "on"] {
-        assert_ne!(report[command]["exit"], 0, "{report:#}");
-        let said = report[command]["said"].to_string();
-        assert!(said.contains(&akon), "{command}: {report:#}");
-        assert!(!said.contains("not connected"), "{command}: {report:#}");
+        let command = &report[command];
+        assert_ne!(command["exit"], 0, "{report:#}");
+        assert!(said(command, &akon), "{report:#}");
+        assert!(!said(command, "not connected"), "{report:#}");
     }
     assert_eq!(report["off"]["exit"], 0, "{report:#}");
     assert_eq!(report["akon_exit"], 0, "{report:#}");
@@ -262,22 +270,11 @@ fn a_forged_state_file_changes_nothing_on_the_host() {
     assert_eq!(report["state_file_left"], false, "{report:#}");
 }
 
-fn said(command: &Value, text: &str) -> bool {
-    command["said"].as_array().is_some_and(|lines| {
-        lines
-            .iter()
-            .any(|line| line.as_str().is_some_and(|line| line.contains(text)))
-    })
-}
-
 #[test]
 fn akon_ignores_the_state_file_of_another_user() {
     let Some(report) = report("foreign") else {
         return;
     };
-    if !report["skipped"].is_null() {
-        return;
-    }
     for command in ["status", "off", "on"] {
         let command = &report[command];
         assert!(said(command, "belongs to another user"), "{report:#}");

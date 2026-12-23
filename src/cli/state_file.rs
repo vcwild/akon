@@ -11,7 +11,7 @@
 //! | --- | --- | --- |
 //! | `vpn on` | fails | goes on, and replaces it |
 //! | `vpn off`, `setup` | warn, and stop a running akon | stop a running akon, or fail |
-//! | `vpn status` | warns, or fails when this user's akon runs | fails |
+//! | `vpn status` | warns, or fails when an akon runs that this user may stop | fails |
 //! | the supervisor | keeps the session, and logs it | keeps the session, and logs it |
 
 use akon_core::error::{AkonError, VpnError};

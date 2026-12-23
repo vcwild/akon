@@ -29,6 +29,7 @@ A plan from the state file does only what akon itself needs undone.
   `sudo`.
 - `akon vpn on` stops with an error when another user's file is in the way, because akon
   cannot record the new session there. The other commands ignore the file with a warning.
+  `akon vpn status` fails when an akon runs behind that file, and names it.
   When a write to the file fails later, akon keeps the session and logs a warning.
 
 The check of the plan is the security boundary. The check of the owner protects a user
