@@ -420,7 +420,7 @@ def scenario_stuck_off(args, work, cert, server_ns):
 
 
 def scenario_pipe(args, work, cert, server_ns):
-    """A heartbeat that reads the state file must not block the supervisor."""
+    """akon lives on without its state file, and `vpn off` still stops it."""
     before = host_state()
     akon, lines = start_akon(args.akon, work, cert)
     wait_for("a tunnel", tun_state, 20)
@@ -430,9 +430,10 @@ def scenario_pipe(args, work, cert, server_ns):
     os.replace(path + ".pipe", path)
     time.sleep(HEARTBEAT_SECS + 2)
     asked_at = time.monotonic()
-    stop(akon)
-    return {"before": before, "after": host_state(), "akon_exit": akon.wait(),
-            "stop_ms": round((time.monotonic() - asked_at) * 1000), "log": lines.since(0)[-8:]}
+    off = akon_once(args, akon_env(work, cert), "off")
+    return {"off_ms": round((time.monotonic() - asked_at) * 1000), "off": off,
+            "before": before, "after": host_state(), "akon_exit": akon.wait(5),
+            "log": lines.since(0)[-8:]}
 
 
 def akon_once(args, env, command):

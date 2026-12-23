@@ -24,7 +24,8 @@ A CLI for managing VPN connections with automatic TOTP (Time-based One-Time Pass
 - **Automatic OTP Generation**: Generates TOTP tokens automatically during connection
 - **Automatic Reconnection**: When the tunnel connection drops, akon resumes the same session over a new connection. It logs in again only when the server refuses the resume
 - **Guaranteed host restore**: `akon vpn off` reconciles every networking change
-  (tun, routes, rp_filter, DNS) from a persisted plan — even after a crash.
+  that outlives the tunnel (routes, rp_filter, DNS) from a persisted plan — even
+  after a crash. The kernel removes the tun when akon exits.
 - **Dead tunnel detection**: Unacknowledged data and server silence reveal a dead tunnel connection, with no probe traffic
 - **Fast & Lightweight**: written in Rust, dependency-light (no external VPN binary)
 

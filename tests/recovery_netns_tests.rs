@@ -214,7 +214,8 @@ fn a_pipe_in_place_of_the_state_file_does_not_hang_akon() {
         return;
     };
     assert_eq!(report["akon_exit"], 0, "{report:#}");
-    assert!(ms(&report, "stop_ms") <= 5_000, "{report:#}");
+    assert_eq!(report["off"]["exit"], 0, "{report:#}");
+    assert!(ms(&report, "off_ms") <= 5_000, "{report:#}");
     assert_eq!(report["after"], report["before"], "{report:#}");
 }
 

@@ -1128,7 +1128,7 @@ pub async fn run_vpn_on(force: bool, foreground: bool) -> Result<(), AkonError> 
                         "[FORCE]".bright_yellow(),
                         "Force reconnection requested - disconnecting first...".bright_yellow()
                     );
-                    let _ = run_vpn_off().await;
+                    run_vpn_off().await?;
                 }
                 (Some(SupervisorVerdict::Frozen { silent }), false) => {
                     warn!("the supervisor (PID {pid}) wrote no heartbeat for {silent:?}; replacing it");
@@ -1141,7 +1141,7 @@ pub async fn run_vpn_on(force: bool, foreground: bool) -> Result<(), AkonError> 
                         )
                         .bright_yellow()
                     );
-                    let _ = run_vpn_off().await;
+                    run_vpn_off().await?;
                 }
                 (
                     Some(SupervisorVerdict::Recovering {
@@ -1210,7 +1210,7 @@ pub async fn run_vpn_on(force: bool, foreground: bool) -> Result<(), AkonError> 
     #[cfg(target_os = "linux")]
     match force {
         true if lock::holder(&state_path).is_some() => {
-            let _ = run_vpn_off().await;
+            run_vpn_off().await?;
         }
         true => {}
         false => match other_akon(&state_path, LEAVE_PATIENCE).await {
@@ -1350,18 +1350,25 @@ struct RecordedSession {
 /// can be left over from an akon that died. A recorded PID counts only while an
 /// akon has it, because the system may have given it to another program.
 fn find_session(state_path: &std::path::Path) -> Result<Option<RecordedSession>, AkonError> {
-    let state = match state_file::read(state_path)? {
-        StateFile::Recorded(state) => Some(state),
-        StateFile::Missing => None,
-        StateFile::Foreign { owner } => {
-            warn_about_foreign_state(state_path, owner);
-            None
-        }
-    };
+    let found = state_file::read(state_path);
     #[cfg(target_os = "linux")]
     let holder = lock::holder(state_path);
     #[cfg(not(target_os = "linux"))]
-    let holder = None;
+    let holder: Option<u64> = None;
+    let state = match found {
+        Ok(StateFile::Recorded(state)) => Some(state),
+        Ok(StateFile::Missing) => None,
+        Ok(StateFile::Foreign { owner }) => {
+            warn_about_foreign_state(state_path, owner);
+            None
+        }
+        // A running akon undoes its host changes itself when it stops.
+        Err(e) if holder.is_some() => {
+            warn!("stopping akon without its state file: {e}");
+            None
+        }
+        Err(e) => return Err(e),
+    };
     let supervisor = holder.or_else(|| {
         let pid = state.as_ref()?.get("pid")?.as_u64()?;
         crate::cli::supervision::is_akon(pid).then_some(pid)
@@ -1372,11 +1379,16 @@ fn find_session(state_path: &std::path::Path) -> Result<Option<RecordedSession>,
     })
 }
 
-/// Whether this user may stop the process `pid`. A process that has exited counts,
-/// because nothing is left to stop.
+/// Whether this user may stop the process `pid`.
 fn may_signal(pid: u64) -> bool {
-    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
-    kill(Pid::from_raw(pid as i32), None) != Err(Errno::EPERM)
+    use nix::{sys::signal::kill, unistd::Pid};
+    is_permitted(kill(Pid::from_raw(pid as i32), None))
+}
+
+/// Whether the kernel lets this user send the signal that gave `sent`. A process
+/// that has exited counts, because nothing is left to stop.
+fn is_permitted(sent: nix::Result<()>) -> bool {
+    sent != Err(nix::errno::Errno::EPERM)
 }
 
 /// Say that akon leaves another user's state file alone.
@@ -2071,11 +2083,27 @@ mod session_tests {
     }
 
     #[test]
-    fn only_root_may_stop_the_akon_of_another_user() {
-        let root = nix::unistd::geteuid().is_root();
+    fn only_a_refused_signal_means_another_users_akon() {
+        use nix::errno::Errno;
         assert!(may_signal(u64::from(std::process::id())));
-        // PID 1 belongs to root.
-        assert_eq!(may_signal(1), root);
+        assert!(is_permitted(Err(Errno::ESRCH)), "it has exited");
+        assert!(!is_permitted(Err(Errno::EPERM)));
+    }
+
+    #[tokio::test]
+    async fn a_running_akon_can_be_stopped_when_its_state_file_is_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        fs::write(&state_path, "not JSON").unwrap();
+        assert!(find_session(&state_path).is_err(), "nothing to stop");
+
+        let _akon = SupervisorLock::acquire(&state_path, Duration::ZERO)
+            .await
+            .unwrap();
+        let session = find_session(&state_path).unwrap().unwrap();
+
+        assert_eq!(session.supervisor, Some(u64::from(std::process::id())));
+        assert_eq!(session.state, None);
     }
 
     #[test]

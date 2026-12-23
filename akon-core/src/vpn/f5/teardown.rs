@@ -72,6 +72,11 @@ impl HostTeardownPlan {
     #[cfg(target_os = "linux")]
     fn replayable(&self, current: Option<u32>) -> (Self, Vec<String>) {
         let mut refused = Vec::new();
+        if let Some(device) = self.device.as_ref().filter(|name| !is_tun_name(name)) {
+            refused.push(format!(
+                "ignored device {device:?}: akon never records this"
+            ));
+        }
         let mut keep = |allowed: bool, entry: String| {
             if !allowed {
                 refused.push(format!("ignored {entry}: akon never records this"));
@@ -79,9 +84,6 @@ impl HostTeardownPlan {
             allowed
         };
 
-        if let Some(device) = &self.device {
-            keep(is_tun_name(device), format!("device {device:?}"));
-        }
         let extra_routes = self
             .extra_routes
             .iter()

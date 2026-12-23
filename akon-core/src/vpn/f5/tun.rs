@@ -488,9 +488,9 @@ impl Drop for LinuxTun {
     /// and ignored if the kernel already reaped it). Together these ensure no
     /// `tun%d` device or device-bound route is ever left behind, on any exit path
     /// (normal disconnect, error, panic, or process teardown). Non-device-bound
-    /// routes (the server pin) and rp_filter are restored by the persisted
-    /// [`HostTeardownPlan`] reconciler (`teardown_host`), which `Drop` also runs
-    /// here for the in-process exit path.
+    /// routes (the server pin) and rp_filter are restored from this process's own
+    /// [`HostTeardownPlan`] by `teardown_host`. After a crash, `replay_recorded_plan`
+    /// does that from the plan in the state file.
     fn drop(&mut self) {
         // Reconcile non-device-bound state (server-pin route, rp_filter) via the
         // recorded plan — these do NOT die with the interface. Best-effort.
