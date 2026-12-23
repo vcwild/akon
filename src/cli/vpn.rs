@@ -1279,6 +1279,14 @@ pub async fn run_vpn_off() -> Result<(), AkonError> {
         );
         return Ok(());
     };
+    if let Some(pid) = session.supervisor.filter(|pid| !may_signal(*pid)) {
+        return Err(AkonError::Vpn(VpnError::ConnectionFailed {
+            reason: format!(
+                "akon (PID {pid}) runs as another user, so you cannot stop it. That user or \
+                 root can run `akon vpn off`"
+            ),
+        }));
+    }
 
     println!(
         "{} {}",
@@ -1316,6 +1324,10 @@ pub async fn stop_before_setup() -> Result<(), AkonError> {
     let Some(session) = find_session(&state_path)? else {
         return Ok(());
     };
+    // An akon of another user has that user's credentials.
+    if session.supervisor.is_some_and(|pid| !may_signal(pid)) {
+        return Ok(());
+    }
     println!(
         "{} Disconnecting the VPN before setup; run {} afterwards to reconnect",
         "[..]".bright_yellow(),
@@ -1358,6 +1370,13 @@ fn find_session(state_path: &std::path::Path) -> Result<Option<RecordedSession>,
         (None, None) => None,
         (supervisor, state) => Some(RecordedSession { supervisor, state }),
     })
+}
+
+/// Whether this user may stop the process `pid`. A process that has exited counts,
+/// because nothing is left to stop.
+fn may_signal(pid: u64) -> bool {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    kill(Pid::from_raw(pid as i32), None) != Err(Errno::EPERM)
 }
 
 /// Say that akon leaves another user's state file alone.
@@ -2049,6 +2068,14 @@ mod session_tests {
 
         assert_eq!(connecting, Some(OtherAkon::Connecting(own)));
         assert_eq!(connected, Some(OtherAkon::Connected));
+    }
+
+    #[test]
+    fn only_root_may_stop_the_akon_of_another_user() {
+        let root = nix::unistd::geteuid().is_root();
+        assert!(may_signal(u64::from(std::process::id())));
+        // PID 1 belongs to root.
+        assert_eq!(may_signal(1), root);
     }
 
     #[test]

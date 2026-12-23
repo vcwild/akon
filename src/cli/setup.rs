@@ -313,7 +313,7 @@ fn prompt_password(prompt: &str) -> Result<String, AkonError> {
             Err(e) if e.kind() == io::ErrorKind::InvalidData => println!(
                 "{} {}",
                 "[ERROR]".bright_red().bold(),
-                "The input has a control key in it. Please try again."
+                "The input is not plain text. Please try again."
                     .bright_red()
                     .bold()
             ),

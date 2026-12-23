@@ -246,7 +246,7 @@ impl NativeF5Backend {
     /// interface). Available once the connection reaches `Connected`. Persist it
     /// (e.g. to the VPN state file) so `akon vpn off` can fully restore the host
     /// even if this process is later killed. See
-    /// [`crate::vpn::f5::teardown::teardown_host`].
+    /// [`crate::vpn::f5::teardown::replay_recorded_plan`].
     pub fn teardown_plan(&self) -> crate::vpn::f5::HostTeardownPlan {
         self.shared.lock().expect("poisoned").teardown_plan.clone()
     }

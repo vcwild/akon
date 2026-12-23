@@ -10,6 +10,7 @@
 //! `vpn.log` and sends one desktop notification through `notify-send`, when
 //! that command exists.
 
+use crate::cli::state_file::{self, StateFile};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
@@ -146,12 +147,22 @@ impl Supervision {
     }
 
     fn write(&self) -> io::Result<()> {
-        let mut state: serde_json::Value = match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({})),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+        let unusable = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+        let mut state = match state_file::read(&self.path) {
+            Ok(StateFile::Recorded(state)) => state,
+            Ok(StateFile::Missing) => return Ok(()),
+            Ok(StateFile::Foreign { owner }) => {
+                return Err(unusable(state_file::foreign(&self.path, owner)))
+            }
+            Err(e) => return Err(unusable(e.to_string())),
         };
-        state["supervisor"] = serde_json::to_value(&self.record)?;
+        state
+            .as_object_mut()
+            .ok_or_else(|| unusable("the state file holds no session".to_string()))?
+            .insert(
+                "supervisor".to_string(),
+                serde_json::to_value(&self.record)?,
+            );
         write_atomic(&self.path, &state.to_string())
     }
 }
@@ -354,6 +365,25 @@ mod tests {
         Supervision::new(&path).enter(Phase::Connected);
 
         assert!(!path.exists());
+    }
+
+    /// Another program can put anything at the path before the first record.
+    #[test]
+    fn a_heartbeat_survives_whatever_is_at_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let supervision = Supervision::new(&path);
+
+        for text in ["[]", "7", "null", "not JSON"] {
+            std::fs::write(&path, text).unwrap();
+            assert!(supervision.write().is_err(), "{text}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+
+        // Opening a pipe that nobody writes to would block the supervisor.
+        std::fs::remove_file(&path).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert!(supervision.write().is_err());
     }
 
     #[test]

@@ -59,15 +59,16 @@ impl HostTeardownPlan {
     /// Whether the interface that has the tun's name now, with index `current`,
     /// belongs to another program.
     fn device_is_foreign(&self, current: Option<u32>) -> bool {
-        matches!((self.ifindex, current), (Some(ours), Some(current)) if ours != current)
+        current.is_some() && current != self.ifindex
     }
 
     /// The part of a recorded plan that akon may replay for any caller, and one
     /// line for each entry that no akon ever records. `current` is the index of
     /// the interface that has the tun's name now.
     ///
-    /// The tun and its own `rp_filter` need no replay: the kernel deletes the tun
-    /// when its akon exits, so what has the name afterwards is not akon's.
+    /// The tun, its `rp_filter` and its DNS need no replay while another program has
+    /// the name: the kernel deletes the tun when its akon exits. The plan leaves
+    /// them out without a line, since akon does record them.
     #[cfg(target_os = "linux")]
     fn replayable(&self, current: Option<u32>) -> (Self, Vec<String>) {
         let mut refused = Vec::new();
@@ -78,6 +79,9 @@ impl HostTeardownPlan {
             allowed
         };
 
+        if let Some(device) = &self.device {
+            keep(is_tun_name(device), format!("device {device:?}"));
+        }
         let extra_routes = self
             .extra_routes
             .iter()
@@ -104,7 +108,7 @@ impl HostTeardownPlan {
                 let own = is_tun_name(iface) && self.device.as_ref() == Some(iface);
                 keep(own, format!("DNS interface {iface:?}"))
             })
-            .filter(|_| current.is_none() || current == self.ifindex)
+            .filter(|_| !self.device_is_foreign(current))
             .cloned();
 
         let plan = Self {
@@ -157,7 +161,7 @@ fn is_rp_filter_of_a_tun(key: &str) -> bool {
 /// Undo what an akon that has exited left on the host, from the plan in the state
 /// file. Anybody can write such a plan, so this does only what akon needs undone:
 /// it removes host routes, restores the host-wide `rp_filter` and reverts the
-/// tun's DNS. It reports every other entry as a warning.
+/// tun's DNS. It reports each entry that no akon records as a warning.
 #[cfg(target_os = "linux")]
 pub fn replay_recorded_plan(plan: &HostTeardownPlan) -> TeardownReport {
     let current = plan
@@ -316,7 +320,7 @@ mod tests {
         assert!(plan(Some(7)).device_is_foreign(Some(9)));
         assert!(!plan(Some(7)).device_is_foreign(Some(7)));
         assert!(!plan(Some(7)).device_is_foreign(None), "it is gone");
-        assert!(!plan(None).device_is_foreign(Some(9)), "a plan from akon 2");
+        assert!(plan(None).device_is_foreign(Some(9)), "a plan from akon 2");
     }
 
     /// What akon records for a full tunnel.
@@ -397,7 +401,7 @@ mod tests {
         let (plan, refused) = forged.replayable(None);
 
         assert!(plan.is_empty(), "{plan:?}");
-        assert_eq!(refused.len(), 3 + 7 + 1, "{refused:?}");
+        assert_eq!(refused.len(), 1 + 3 + 7 + 1, "{refused:?}");
     }
 
     #[test]

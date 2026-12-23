@@ -23,6 +23,7 @@ Scenarios:
   crash      akon is killed, then `akon vpn on` and `akon vpn off` run.
   crash_off  akon is killed, then only `akon vpn off` runs.
   stuck_off  akon hangs, so `akon vpn off` has to kill it.
+  pipe       a pipe that nobody writes to replaces the state file.
   forged     `akon vpn off` gets a state file that akon did not write.
   foreign    another user's file is at the path of the state file.
   hangup     the terminal closes as soon as `akon vpn on` returns.
@@ -52,6 +53,8 @@ POLL_SECS = 6
 # Any address the full tunnel routes into the tun. The test server echoes it.
 ECHO_TARGET = ("203.0.113.7", 7777)
 PING_EVERY = 0.1
+# The supervisor writes its heartbeat to the state file this often.
+HEARTBEAT_SECS = 10
 
 
 def run(*args, ns=None, stdin=None):
@@ -416,6 +419,22 @@ def scenario_stuck_off(args, work, cert, server_ns):
     return {"before": before, "after": after, "off": off, "akon_exit": akon.wait(5)}
 
 
+def scenario_pipe(args, work, cert, server_ns):
+    """A heartbeat that reads the state file must not block the supervisor."""
+    before = host_state()
+    akon, lines = start_akon(args.akon, work, cert)
+    wait_for("a tunnel", tun_state, 20)
+    path = akon_env(work, cert)["AKON_STATE_FILE"]
+    wait_for("the state file", lambda: os.path.exists(path), 5)
+    os.mkfifo(path + ".pipe")
+    os.replace(path + ".pipe", path)
+    time.sleep(HEARTBEAT_SECS + 2)
+    asked_at = time.monotonic()
+    stop(akon)
+    return {"before": before, "after": host_state(), "akon_exit": akon.wait(),
+            "stop_ms": round((time.monotonic() - asked_at) * 1000), "log": lines.since(0)[-8:]}
+
+
 def akon_once(args, env, command):
     done = subprocess.run([args.akon, "vpn", command], env=env, capture_output=True, text=True)
     return {"exit": done.returncode, "said": (done.stdout + done.stderr).splitlines()}
@@ -517,6 +536,7 @@ COMMANDS = {
     "crash": scenario_crash,
     "crash_off": scenario_crash_off,
     "stuck_off": scenario_stuck_off,
+    "pipe": scenario_pipe,
     "forged": scenario_forged,
     "foreign": scenario_foreign,
     "hangup": scenario_hangup,

@@ -20,14 +20,16 @@ to 3.0.1 checked neither the plan nor the owner of the file.
 A plan from the state file does only what akon itself needs undone.
 
 - `replay_recorded_plan` removes host routes (`/32`), sets `net.ipv4.conf.all.rp_filter`
-  to `0`, `1` or `2`, and reverts the DNS of a `tun<N>` interface. It ignores every other
-  entry and logs a warning.
+  to `0`, `1` or `2`, and reverts the DNS of the tun. It ignores every other entry, and
+  logs a warning for an entry that akon never records.
 - A replay deletes no interface. The kernel deletes akon's tun when its akon exits, so an
   interface that still has the name belongs to another program.
-- akon reads the file only if it belongs to the user who runs akon, or to root. Under
-  `sudo`, akon also accepts the user who called `sudo`.
+- Every akon process, the supervisor included, reads the file only if it belongs to the
+  user who runs akon, or to root. Under `sudo`, akon also accepts the user who called
+  `sudo`.
 - `akon vpn on` stops with an error when another user's file is in the way, because akon
   cannot record the new session there. The other commands ignore the file with a warning.
+  When a write to the file fails later, akon keeps the session and logs a warning.
 
 The check of the plan is the security boundary. The check of the owner protects a user
 from another user's file, but it cannot stop a caller who writes their own file.

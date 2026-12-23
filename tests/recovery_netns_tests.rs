@@ -209,6 +209,16 @@ fn vpn_off_leaves_nothing_behind_when_it_has_to_kill_akon() {
 }
 
 #[test]
+fn a_pipe_in_place_of_the_state_file_does_not_hang_akon() {
+    let Some(report) = report("pipe") else {
+        return;
+    };
+    assert_eq!(report["akon_exit"], 0, "{report:#}");
+    assert!(ms(&report, "stop_ms") <= 5_000, "{report:#}");
+    assert_eq!(report["after"], report["before"], "{report:#}");
+}
+
+#[test]
 fn a_forged_state_file_changes_nothing_on_the_host() {
     let Some(report) = report("forged") else {
         return;
