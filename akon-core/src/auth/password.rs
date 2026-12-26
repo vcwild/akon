@@ -76,9 +76,9 @@ impl LoginSecrets {
         Self { pin, otp_secret }
     }
 
-    /// The password for a login now: the PIN followed by the current OTP.
-    pub fn password(&self) -> Result<VpnPassword, AkonError> {
-        generate_password_from_credentials(&self.pin, &self.otp_secret, None)
+    /// The password for a login at `unix_secs`: the PIN followed by the OTP.
+    pub fn password_at(&self, unix_secs: u64) -> Result<VpnPassword, AkonError> {
+        generate_password_from_credentials(&self.pin, &self.otp_secret, Some(unix_secs))
     }
 }
 
@@ -169,7 +169,7 @@ mod tests {
             OtpSecret::new("JBSWY3DPEHPK3PXP".to_string()),
         );
 
-        let password = secrets.password().unwrap();
+        let password = secrets.password_at(1_609_459_200).unwrap();
 
         assert_eq!(password.expose().len(), 10);
         assert!(password.expose().starts_with("4321"));

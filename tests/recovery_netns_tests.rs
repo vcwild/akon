@@ -169,6 +169,15 @@ fn a_roam_to_a_new_address_resumes_at_once() {
 }
 
 #[test]
+fn an_expired_session_logs_in_again_and_carries_traffic_at_once() {
+    let Some(report) = report("relogin") else {
+        return;
+    };
+    assert_eq!(report["new_tun"], true, "{report:#}");
+    assert!(ms(&report, "outage_ms") <= OUTAGE_BAR_MS, "{report:#}");
+}
+
+#[test]
 fn two_vpn_on_at_once_leave_one_supervisor() {
     let Some(report) = report("two_on") else {
         return;
@@ -196,6 +205,10 @@ fn vpn_on_after_a_crash_undoes_what_the_dead_akon_left() {
         return;
     };
     assert_ne!(report["left_behind"], report["before"], "{report:#}");
+    assert!(
+        report["log"].to_string().contains("one-time code once"),
+        "the second login reused the code: {report:#}"
+    );
     assert_eq!(report["off_exit"], 0, "{report:#}");
     assert_eq!(report["after"], report["before"], "{report:#}");
 }

@@ -119,8 +119,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let actor = Arc::new(F5ServerActor::new(F5ServerScript {
         assigned_ip: assigned,
         poll_every,
+        one_time_codes: true,
         ..F5ServerScript::default()
     }));
+
+    // SIGUSR1 ends the session, as the time limit of a real server does.
+    let mut expire = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
+    let session = Arc::clone(&actor);
+    tokio::spawn(async move {
+        while expire.recv().await.is_some() {
+            session.expire();
+        }
+    });
 
     let listener = TcpListener::bind(&listen).await?;
     eprintln!("f5_test_server: listening on {listen} (SAN={san})");

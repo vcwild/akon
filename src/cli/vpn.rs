@@ -7,6 +7,8 @@
 
 #[cfg(target_os = "linux")]
 use crate::cli::lock::{self, SupervisorLock};
+#[cfg(target_os = "linux")]
+use crate::cli::one_time_code;
 use crate::cli::state_file::{self, StateFile};
 use akon_core::auth::password::LoginSecrets;
 use akon_core::config::toml_config::{get_config_path, TomlConfig};
@@ -36,6 +38,10 @@ fn print_error_suggestions(error: &VpnError) {
                 "akon setup".bright_cyan()
             );
             eprintln!("   {} Ensure your account is not locked", "-".bright_blue());
+            eprintln!(
+                "   {} Wait 30 s if another program just logged in with the same code",
+                "-".bright_blue()
+            );
         }
         VpnError::NetworkError { reason } if reason.contains("SSL") || reason.contains("TLS") => {
             eprintln!(
@@ -488,6 +494,19 @@ async fn native_connect_once(
         );
     }
 
+    let code_file = one_time_code::path();
+    let wait = match login {
+        Login::First => one_time_code::wait(&code_file, one_time_code::now()),
+        Login::Recovery => None,
+    };
+    if let Some(wait) = wait {
+        info!("{}", one_time_code::notice(wait));
+        tokio::select! {
+            _ = stop.recv() => return Ok(None),
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+
     let reached = tokio::select! {
         _ = stop.recv() => return Ok(None),
         reached = reach(|| NativeF5Backend::connect_from_config(config), login.patience()) => reached,
@@ -499,7 +518,11 @@ async fn native_connect_once(
         })
     })?;
 
-    let password = secrets.password()?;
+    let now = one_time_code::now();
+    let password = secrets.password_at(now.as_secs())?;
+    if let Err(e) = one_time_code::record(&code_file, now) {
+        warn!("cannot record the use of a one-time code: {e}");
+    }
     let credentials = Credentials::new(config.username.clone(), password.expose());
     let mut events = backend.connect(credentials).map_err(|e| {
         AkonError::Vpn(VpnError::ConnectionFailed {

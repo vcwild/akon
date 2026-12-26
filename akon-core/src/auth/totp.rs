@@ -8,6 +8,9 @@ use crate::error::AkonError;
 use crate::types::{OtpSecret, TotpToken};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// How long one code lasts, in seconds.
+pub const PERIOD: u64 = 30;
+
 /// Get HOTP counter from timestamp
 ///
 /// Matches auto-openconnect's logic: `int(time.time() / 30)`
@@ -20,7 +23,7 @@ fn get_hotp_counter(timestamp: Option<u64>) -> Result<u64, AkonError> {
             .as_secs()
     });
 
-    Ok(ts / 30) // Integer division, matching Python
+    Ok(ts / PERIOD) // Integer division, matching Python
 }
 
 /// Generate OTP token from secret, matching auto-openconnect's algorithm

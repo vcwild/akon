@@ -3,6 +3,17 @@
 All notable changes to akon are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [3.0.3] — 2026-12-26
+
+### Fixed
+
+- **`akon vpn on` waits for a new one-time code.** The server takes each code once.
+  A second login within 30 s sent the same code, and akon then blamed the PIN. akon
+  now remembers which code it used, says that it waits, and connects with the next
+  one. The wait is 30 s at most.
+- When the server rejects a login, akon says that the PIN or the one-time code is the
+  cause. The tips name a code that another program used.
+
 ## [3.0.2] — 2026-12-23
 
 This release fixes a local privilege escalation. Install it on every host that has
