@@ -54,6 +54,8 @@ pub struct F5ServerScript {
     /// How many notice pages to show before the login form. Each has one hidden
     /// field and asks for nothing.
     pub notices: u32,
+    /// Take each login form once, as a server that checks one-time codes.
+    pub one_time_codes: bool,
 }
 
 impl Default for F5ServerScript {
@@ -69,6 +71,7 @@ impl Default for F5ServerScript {
             poll_every: None,
             starting: false,
             notices: 0,
+            one_time_codes: false,
         }
     }
 }
@@ -138,6 +141,12 @@ pub struct F5ServerActor {
     open: std::sync::atomic::AtomicU32,
     /// Ends the tunnel that serves the session when a resume takes it over.
     takeover: tokio::sync::Notify,
+    /// The last credentials that a client submitted.
+    last_login: std::sync::Mutex<Vec<u8>>,
+    /// Whether the session has expired and needs a new login.
+    expired: std::sync::atomic::AtomicBool,
+    /// Ends the tunnel when the session expires.
+    expiry: tokio::sync::Notify,
 }
 
 impl F5ServerActor {
@@ -151,7 +160,18 @@ impl F5ServerActor {
             logouts: std::sync::atomic::AtomicU32::new(0),
             open: std::sync::atomic::AtomicU32::new(0),
             takeover: tokio::sync::Notify::new(),
+            last_login: std::sync::Mutex::default(),
+            expired: std::sync::atomic::AtomicBool::new(false),
+            expiry: tokio::sync::Notify::new(),
         }
+    }
+
+    /// End the session as a real server does at its time limit: it ends the
+    /// tunnel, and answers a resume with HTTP 504 until the next login.
+    pub fn expire(&self) {
+        self.expired
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.expiry.notify_waiters();
     }
 
     /// How many `/myvpn` upgrades this session has answered.
@@ -190,7 +210,7 @@ impl F5ServerActor {
                 }
             } else if method == "POST" {
                 // Credential submission.
-                self.handle_auth_post(transport).await;
+                self.handle_auth_post(transport, &request).await;
             } else if path.contains("index.php3") {
                 self.respond(transport, 200, &[], profile_xml().as_bytes())
                     .await;
@@ -294,8 +314,16 @@ impl F5ServerActor {
         }
     }
 
-    async fn handle_auth_post<T: Transport + ?Sized>(&self, transport: &mut T) {
-        if self.script.accept_auth {
+    async fn handle_auth_post<T: Transport + ?Sized>(&self, transport: &mut T, request: &[u8]) {
+        let body = request
+            .windows(4)
+            .position(|end| end == b"\r\n\r\n")
+            .map_or(request, |at| &request[at..]);
+        let last = std::mem::replace(&mut *self.last_login.lock().unwrap(), body.to_vec());
+        let used = self.script.one_time_codes && last == body;
+        if self.script.accept_auth && !used {
+            self.expired
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             let cookies = [
                 ("Set-Cookie", "MRHSession=fakesession; path=/; secure"),
                 ("Set-Cookie", "F5_ST=1z1z1z1700000000z3600; path=/"),
@@ -316,6 +344,7 @@ impl F5ServerActor {
             .upgrades
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let status = match earlier {
+            _ if self.expired.load(std::sync::atomic::Ordering::SeqCst) => 504,
             0 => self.script.tunnel_status,
             _ => self.script.resume_status,
         };
@@ -339,6 +368,9 @@ impl F5ServerActor {
         let takeover = self.takeover.notified();
         tokio::pin!(takeover);
         takeover.as_mut().enable();
+        let expiry = self.expiry.notified();
+        tokio::pin!(expiry);
+        expiry.as_mut().enable();
         let mut polls = self
             .script
             .poll_every
@@ -354,7 +386,12 @@ impl F5ServerActor {
             let n = tokio::select! {
                 // A resume took the session over: this tunnel ends.
                 _ = &mut takeover => return,
-                _ = &mut life, if held > 0 && !ended => {
+                _ = async {
+                    tokio::select! {
+                        () = &mut life, if held > 0 => {}
+                        () = &mut expiry => {}
+                    }
+                }, if !ended => {
                     ended = true;
                     let mut end = build_ncp_frame(&ppp::lcp_terminate_request(2));
                     let reason = b"No network protocols running";

@@ -7,6 +7,8 @@
 
 #[cfg(target_os = "linux")]
 use crate::cli::lock::{self, SupervisorLock};
+#[cfg(target_os = "linux")]
+use crate::cli::one_time_code;
 use crate::cli::state_file::{self, StateFile};
 use akon_core::auth::password::LoginSecrets;
 use akon_core::config::toml_config::{get_config_path, TomlConfig};
@@ -16,10 +18,20 @@ use std::fs;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
+/// Whether the server rejected the login. The background child reports only the
+/// text of its error, so the parent has to look at that.
+fn is_rejected_login(error: &VpnError) -> bool {
+    match error {
+        VpnError::AuthenticationFailed => true,
+        VpnError::ConnectionFailed { reason } => reason.starts_with("authentication failed"),
+        _ => false,
+    }
+}
+
 /// Print actionable suggestions based on VPN error type.
 fn print_error_suggestions(error: &VpnError) {
     match error {
-        VpnError::AuthenticationFailed => {
+        rejected if is_rejected_login(rejected) => {
             eprintln!(
                 "\n{} {}",
                 "[TIP]".bright_yellow(),
@@ -36,6 +48,10 @@ fn print_error_suggestions(error: &VpnError) {
                 "akon setup".bright_cyan()
             );
             eprintln!("   {} Ensure your account is not locked", "-".bright_blue());
+            eprintln!(
+                "   {} Wait 30 s if another program just logged in with the same code",
+                "-".bright_blue()
+            );
         }
         VpnError::NetworkError { reason } if reason.contains("SSL") || reason.contains("TLS") => {
             eprintln!(
@@ -499,7 +515,15 @@ async fn native_connect_once(
         })
     })?;
 
-    let password = secrets.password()?;
+    let code_file = one_time_code::path();
+    let now = tokio::select! {
+        _ = stop.recv() => return Ok(None),
+        now = one_time_code::next(&code_file) => now,
+    };
+    let password = secrets.password_at(now.as_secs())?;
+    if let Err(e) = one_time_code::record(&code_file, now) {
+        warn!("cannot record the use of a one-time code: {e}");
+    }
     let credentials = Credentials::new(config.username.clone(), password.expose());
     let mut events = backend.connect(credentials).map_err(|e| {
         AkonError::Vpn(VpnError::ConnectionFailed {
@@ -1946,6 +1970,26 @@ pub fn run_vpn_status() -> Result<(), AkonError> {
 
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+    use akon_core::vpn::f5::F5Error;
+
+    #[test]
+    fn a_login_that_the_background_child_reports_as_rejected_counts() {
+        let reported = |error: F5Error| VpnError::ConnectionFailed {
+            reason: error.to_string(),
+        };
+
+        assert!(is_rejected_login(&reported(F5Error::AuthFailed(
+            "x".into()
+        ))));
+        assert!(!is_rejected_login(&reported(F5Error::LoginUnavailable(
+            "x".into()
+        ))));
     }
 }
 

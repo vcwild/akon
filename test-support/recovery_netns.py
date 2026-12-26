@@ -18,9 +18,11 @@ Scenarios:
   silent     the tunnel is idle; the router drops the tunnel connection.
   pin        user traffic flows; the pin route to the server disappears.
   roam       user traffic flows; the host moves to a new address.
+  relogin    user traffic flows; the session expires, so akon logs in again.
   two_on     a second `akon vpn on` starts while the first still connects.
   off_early  `akon vpn off` runs while `akon vpn on` still connects.
-  crash      akon is killed, then `akon vpn on` and `akon vpn off` run.
+  crash      akon is killed, then `akon vpn on` and `akon vpn off` run. The second
+             login comes at once, so it has to wait for a new one-time code.
   crash_off  akon is killed, then only `akon vpn off` runs.
   stuck_off  akon hangs, so `akon vpn off` has to kill it.
   stuck_lost akon hangs, and its state file is damaged.
@@ -57,6 +59,8 @@ ECHO_TARGET = ("203.0.113.7", 7777)
 PING_EVERY = 0.1
 # The supervisor writes its heartbeat to the state file this often.
 HEARTBEAT_SECS = 10
+# The recovery starts its logins at least this far apart.
+LOGIN_GAP_SECS = 35
 
 
 def run(*args, ns=None, stdin=None):
@@ -281,6 +285,30 @@ def scenario_roam(ctx):
     run("ip", "route", "replace", "default", "via", GATEWAY, "dev", "phy0")
 
 
+def scenario_relogin(args, work, cert, server_ns):
+    """The server ends the session, and the new login brings a new tun."""
+    akon, lines = start_akon(args.akon, work, cert)
+    try:
+        pinger = Pinger()
+        pinger.sending.set()
+        started = time.monotonic()
+        wait_for("echoes", lambda: len(pinger.replies_after(started)) >= 5, 50)
+        before = tun_state()
+        # Logins are at least 35 s apart.
+        time.sleep(LOGIN_GAP_SECS + 1)
+        fault_at = time.monotonic()
+        os.kill(server_ns, signal.SIGUSR1)
+        wait_for("a new login", lambda: lines.first("logged in again", fault_at), 20)
+        time.sleep(3)
+        return {
+            "outage_ms": round(pinger.longest_gap(fault_at - 0.5, time.monotonic()) * 1000),
+            "new_tun": before[0] != tun_state()[0],
+            "log": lines.since(fault_at)[-20:],
+        }
+    finally:
+        stop(akon)
+
+
 def block_server(ns):
     """Drop every new and running connection to the server."""
     rules = (
@@ -372,6 +400,9 @@ def host_state():
 
 def scenario_crash(args, work, cert, server_ns):
     """The next `vpn on` finds the host as the killed akon left it."""
+    # Both logins must come in one 30 s period, so that the second has to wait.
+    if time.time() % 30 > 15:
+        time.sleep(30 - time.time() % 30)
     rp_filter("1")
     before = host_state()
     akon, _ = start_akon(args.akon, work, cert)
@@ -381,7 +412,7 @@ def scenario_crash(args, work, cert, server_ns):
     left_behind = host_state()
     akon, lines = start_akon(args.akon, work, cert)
     try:
-        wait_for("a second tunnel", tun_state, 20)
+        wait_for("a second tunnel", tun_state, 50)
         time.sleep(1)
         off = subprocess.run([args.akon, "vpn", "off"], env=akon_env(work, cert),
                              capture_output=True, text=True)
@@ -390,7 +421,7 @@ def scenario_crash(args, work, cert, server_ns):
             "left_behind": left_behind,
             "after": host_state(),
             "off_exit": off.returncode,
-            "log": lines.since(0)[-20:],
+            "log": lines.since(0),
         }
     finally:
         stop(akon)
@@ -567,6 +598,7 @@ def stop(akon):
 
 
 COMMANDS = {
+    "relogin": scenario_relogin,
     "two_on": scenario_two_on,
     "off_early": scenario_off_early,
     "crash": scenario_crash,

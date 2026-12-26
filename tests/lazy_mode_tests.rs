@@ -79,7 +79,7 @@ fn test_lazy_mode_enabled_invokes_vpn_on() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     // The background child fails on the keyring at once; the parent must
-    // report it then, not after its 60 s wait for the child to connect.
+    // report it then, not after its long wait for the child to connect.
     assert!(
         started.elapsed() < Duration::from_secs(20),
         "lazy mode took {:?} to report a missing keyring entry, stderr: {stderr}",

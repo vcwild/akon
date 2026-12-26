@@ -720,7 +720,7 @@ async fn authenticate(
             let this = Some((next_path.clone(), names));
             if submitted == this {
                 return Err(F5Error::AuthFailed(
-                    "the server asked for the same credentials again".into(),
+                    "the server rejected the PIN or the one-time code".into(),
                 ));
             }
             submitted = this;

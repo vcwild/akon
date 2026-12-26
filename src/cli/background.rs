@@ -19,12 +19,13 @@
 //!    in memory (ADR 0004).
 //! 3. Child connects; on `Connected` it writes `<ip>\t<device>` to a temp ready
 //!    file, then continues running the VPN in the background.
-//! 4. Parent polls the ready file (bounded: 60 s). On success, prints the
+//! 4. Parent polls the ready file (bounded: 125 s). On success, prints the
 //!    connected summary and returns (exit 0). On timeout or child exit, prints
 //!    the error (exit 1).
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use crate::cli::one_time_code;
     use akon_core::config::VpnConfig;
     use akon_core::error::{AkonError, VpnError};
     use colored::Colorize;
@@ -113,6 +114,17 @@ mod imp {
             config.server.bright_yellow()
         );
 
+        // The child waits; this only tells the user why.
+        let code_file = one_time_code::path();
+        let now = one_time_code::now();
+        if let Some(wait) = one_time_code::wait(&code_file, now) {
+            println!(
+                "{} {}",
+                "[WAIT]".bright_yellow(),
+                one_time_code::notice(wait).bright_yellow()
+            );
+        }
+
         // The child's own lines start here; an early exit reports the last one.
         let log_start = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
         let mut child = child_cmd.spawn().map_err(|e| {
@@ -124,11 +136,11 @@ mod imp {
         // below only notices when it exits before reporting.
 
         // Poll for the ready file. The child writes it once Connected or on
-        // failure. Its own limits add up to about 90 s: 30 for the keyring, 20
-        // for the login, and the rest for the name lookup, the connection and
-        // the host's DNS. An earlier end here would report a failure for a VPN
-        // that then connects.
-        const TIMEOUT: Duration = Duration::from_secs(95);
+        // failure. Its own limits add up to about 120 s: 30 for the keyring, 30
+        // for a new one-time code, 20 for the login, and the rest for the name
+        // lookup, the connection and the host's DNS. An earlier end here would
+        // report a failure for a VPN that then connects.
+        const TIMEOUT: Duration = Duration::from_secs(125);
         let start = Instant::now();
         let ready = loop {
             if let Ok(content) = fs::read_to_string(&ready_file) {
