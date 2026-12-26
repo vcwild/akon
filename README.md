@@ -492,8 +492,7 @@ The debug log shows the HTTP requests, the PPP handshake, the routes and the DNS
    The command prints `0`.
 
 6. Replace the name and the addresses of your VPN server, if they are private. The debug log shows them.
-7. Wait until 30 seconds have passed since step 3. The VPN server can refuse a one-time code that it already received.
-8. Start the VPN again without the debug log:
+7. Start the VPN again without the debug log:
 
    ```bash
    akon vpn off && akon vpn on

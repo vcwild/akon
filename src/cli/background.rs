@@ -25,6 +25,7 @@
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use crate::cli::one_time_code;
     use akon_core::config::VpnConfig;
     use akon_core::error::{AkonError, VpnError};
     use colored::Colorize;
@@ -114,13 +115,13 @@ mod imp {
         );
 
         // The child waits; this only tells the user why.
-        let code_file = crate::cli::one_time_code::path();
-        let now = crate::cli::one_time_code::now();
-        if let Some(wait) = crate::cli::one_time_code::wait(&code_file, now) {
+        let code_file = one_time_code::path();
+        let now = one_time_code::now();
+        if let Some(wait) = one_time_code::wait(&code_file, now) {
             println!(
                 "{} {}",
                 "[WAIT]".bright_yellow(),
-                crate::cli::one_time_code::notice(wait).bright_yellow()
+                one_time_code::notice(wait).bright_yellow()
             );
         }
 
@@ -136,8 +137,8 @@ mod imp {
 
         // Poll for the ready file. The child writes it once Connected or on
         // failure. Its own limits add up to about 120 s: 30 for the keyring, 30
-        // for a new one-time code, 20 for the login, and the rest for the name lookup, the connection and
-        // the host's DNS. An earlier end here would report a failure for a VPN
+        // for a new one-time code, 20 for the login, and the rest for the name
+        // lookup, the connection and the host's DNS. An earlier end here would report a failure for a VPN
         // that then connects.
         const TIMEOUT: Duration = Duration::from_secs(125);
         let start = Instant::now();

@@ -400,6 +400,9 @@ def host_state():
 
 def scenario_crash(args, work, cert, server_ns):
     """The next `vpn on` finds the host as the killed akon left it."""
+    # Both logins must come in one 30 s period, so that the second has to wait.
+    if time.time() % 30 > 15:
+        time.sleep(30 - time.time() % 30)
     rp_filter("1")
     before = host_state()
     akon, _ = start_akon(args.akon, work, cert)

@@ -494,19 +494,6 @@ async fn native_connect_once(
         );
     }
 
-    let code_file = one_time_code::path();
-    let wait = match login {
-        Login::First => one_time_code::wait(&code_file, one_time_code::now()),
-        Login::Recovery => None,
-    };
-    if let Some(wait) = wait {
-        info!("{}", one_time_code::notice(wait));
-        tokio::select! {
-            _ = stop.recv() => return Ok(None),
-            () = tokio::time::sleep(wait) => {}
-        }
-    }
-
     let reached = tokio::select! {
         _ = stop.recv() => return Ok(None),
         reached = reach(|| NativeF5Backend::connect_from_config(config), login.patience()) => reached,
@@ -518,7 +505,11 @@ async fn native_connect_once(
         })
     })?;
 
-    let now = one_time_code::now();
+    let code_file = one_time_code::path();
+    let now = tokio::select! {
+        _ = stop.recv() => return Ok(None),
+        now = one_time_code::next(&code_file) => now,
+    };
     let password = secrets.password_at(now.as_secs())?;
     if let Err(e) = one_time_code::record(&code_file, now) {
         warn!("cannot record the use of a one-time code: {e}");

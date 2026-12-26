@@ -54,7 +54,7 @@ pub struct F5ServerScript {
     /// How many notice pages to show before the login form. Each has one hidden
     /// field and asks for nothing.
     pub notices: u32,
-    /// Take each password once, as a server that checks one-time codes.
+    /// Take each login form once, as a server that checks one-time codes.
     pub one_time_codes: bool,
 }
 

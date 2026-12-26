@@ -1,9 +1,8 @@
 //! Which one-time code akon used last.
 //!
 //! The server takes each code once. A second login in the same 30 s would send
-//! the same code, and the server answers that like a wrong PIN. So `vpn on`
-//! waits for the next code. A recovery has no need to wait, because its logins
-//! are at least 35 s apart.
+//! the same code, and the server answers that like a wrong PIN. That answer also
+//! ends a recovery for good. So each login waits for a code that is still new.
 //!
 //! The file holds the number of the 30 s period, and nothing about the code.
 
@@ -34,6 +33,18 @@ pub fn wait(path: &Path, now: Duration) -> Option<Duration> {
     (used == period).then(|| Duration::from_secs((period + 1) * PERIOD) - now)
 }
 
+/// The time of a code that akon has not used, after a wait if necessary.
+pub async fn next(path: &Path) -> Duration {
+    loop {
+        let now = now();
+        let Some(wait) = wait(path, now) else {
+            return now;
+        };
+        tracing::info!("{}", notice(wait));
+        tokio::time::sleep(wait).await;
+    }
+}
+
 /// Remember that a login uses the code of `now`.
 pub fn record(path: &Path, now: Duration) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -46,7 +57,7 @@ pub fn record(path: &Path, now: Duration) -> io::Result<()> {
 pub fn notice(wait: Duration) -> String {
     format!(
         "The server takes each one-time code once; waiting {} s for the next one",
-        wait.as_secs() + 1
+        (wait + Duration::from_millis(999)).as_secs()
     )
 }
 
