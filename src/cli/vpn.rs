@@ -18,10 +18,20 @@ use std::fs;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
+/// Whether the server rejected the login. The background child reports only the
+/// text of its error, so the parent has to look at that.
+fn is_rejected_login(error: &VpnError) -> bool {
+    match error {
+        VpnError::AuthenticationFailed => true,
+        VpnError::ConnectionFailed { reason } => reason.starts_with("authentication failed"),
+        _ => false,
+    }
+}
+
 /// Print actionable suggestions based on VPN error type.
 fn print_error_suggestions(error: &VpnError) {
     match error {
-        VpnError::AuthenticationFailed => {
+        rejected if is_rejected_login(rejected) => {
             eprintln!(
                 "\n{} {}",
                 "[TIP]".bright_yellow(),
@@ -1960,6 +1970,26 @@ pub fn run_vpn_status() -> Result<(), AkonError> {
 
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+    use akon_core::vpn::f5::F5Error;
+
+    #[test]
+    fn a_login_that_the_background_child_reports_as_rejected_counts() {
+        let reported = |error: F5Error| VpnError::ConnectionFailed {
+            reason: error.to_string(),
+        };
+
+        assert!(is_rejected_login(&reported(F5Error::AuthFailed(
+            "x".into()
+        ))));
+        assert!(!is_rejected_login(&reported(F5Error::LoginUnavailable(
+            "x".into()
+        ))));
     }
 }
 

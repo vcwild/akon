@@ -138,8 +138,8 @@ mod imp {
         // Poll for the ready file. The child writes it once Connected or on
         // failure. Its own limits add up to about 120 s: 30 for the keyring, 30
         // for a new one-time code, 20 for the login, and the rest for the name
-        // lookup, the connection and the host's DNS. An earlier end here would report a failure for a VPN
-        // that then connects.
+        // lookup, the connection and the host's DNS. An earlier end here would
+        // report a failure for a VPN that then connects.
         const TIMEOUT: Duration = Duration::from_secs(125);
         let start = Instant::now();
         let ready = loop {

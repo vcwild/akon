@@ -28,9 +28,9 @@ const JITTER: f64 = 0.2;
 /// The resume gaps start again from the first after this long with no attempt.
 const QUIET_RESET: Duration = Duration::from_secs(300);
 
-/// The minimum gap between the starts of two logins. A TOTP code lasts 30 s,
-/// so a login never reuses one, and the server's 15 to 30 s "no favorites"
-/// window after a login has passed. The gap doubles after each login, also one
+/// The minimum gap between the starts of two logins. After it, the
+/// server's 15 to 30 s "no favorites" window has passed, and there is usually a
+/// new TOTP code. akon still checks the code before each login. The gap doubles after each login, also one
 /// that worked, so a session that keeps dying does not log in every 35 s.
 const LOGIN_GAP: Duration = Duration::from_secs(35);
 
