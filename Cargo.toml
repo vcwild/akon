@@ -112,6 +112,12 @@ tokio = { version = "1.35", features = ["test-util"] }
 incremental = true
 # Split debuginfo to separate files for better caching
 split-debuginfo = "unpacked"
+# Keep file and line numbers in backtraces, but leave out variable data to save disk space
+debug = "line-tables-only"
+
+# Leave debug info out of dependencies
+[profile.dev.package."*"]
+debug = false
 
 [profile.test]
 # Inherit from dev profile for consistency
